@@ -1,0 +1,24 @@
+name: hindsight-hygiene
+repo: https://github.com/cygnostik/hermes-hindsight-hygiene
+sha: 423d59026660e82fb2370468bbffd359bde0b313
+subdir: ""
+description: "Keep Hindsight 2.0 memory banks honest: isolation, guarded corrections, a silent cron gate."
+maintainer: cygnostik
+tier: community
+category: memory
+requires_hermes: ">=0.23.2"
+docs_url: "https://github.com/cygnostik/hermes-hindsight-hygiene#readme"
+version: "1.0.0"
+title: "Hindsight Hygiene"
+image: "https://raw.githubusercontent.com/cygnostik/hermes-hindsight-hygiene/423d59026660e82fb2370468bbffd359bde0b313/docs/media/catalog-banner.png"
+screenshots:
+  - "https://raw.githubusercontent.com/cygnostik/hermes-hindsight-hygiene/423d59026660e82fb2370468bbffd359bde0b313/docs/media/screenshot-isolation.png"
+  - "https://raw.githubusercontent.com/cygnostik/hermes-hindsight-hygiene/423d59026660e82fb2370468bbffd359bde0b313/docs/media/screenshot-guard.png"
+  - "https://raw.githubusercontent.com/cygnostik/hermes-hindsight-hygiene/423d59026660e82fb2370468bbffd359bde0b313/docs/media/screenshot-correction-and-gate.png"
+readme: true
+platforms: []
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
