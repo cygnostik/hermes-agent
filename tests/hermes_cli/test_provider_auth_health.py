@@ -180,6 +180,46 @@ def test_property_cli_notice_freshness_and_profile_isolation(events):
 
 
 @pytest.mark.parametrize(
+    ("row_state", "expected"),
+    [
+        pytest.param({"last_status": "ok"}, AuthHealthStatus.HEALTHY, id="live"),
+        pytest.param({"last_status": "dead"}, AuthHealthStatus.STALE, id="dead"),
+        pytest.param(
+            {"last_status": "exhausted", "last_error_code": 429, "last_error_reset_at": 4102444800},
+            AuthHealthStatus.HEALTHY, id="quota-cooldown",
+        ),
+    ],
+)
+def test_codex_health_checks_independent_login_after_singleton_quarantine(tmp_path, monkeypatch, row_state, expected):
+    """A rejected singleton says nothing about a separate ``hermes auth add`` login (#175640)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    marker = {"relogin_required": True, "code": "refresh_token_reused", "message": "old failure"}
+    row = {
+        "id": "other", "source": "manual:device_code", "auth_type": "oauth",
+        "access_token": "other-at", "refresh_token": "other-rt", **row_state,
+    }
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "version": 1,
+        "providers": {"openai-codex": {"tokens": {}, "last_auth_error": marker}},
+        "credential_pool": {"openai-codex": [row]},
+    }), encoding="utf-8")
+    before = auth_file.read_bytes()
+
+    health = evaluate_provider_auth_health("openai-codex", attempt_refresh=False)
+
+    assert health.status is expected
+    if expected is AuthHealthStatus.STALE:
+        assert health.reason is StaleReason.REFRESH_REJECTED
+        assert health.detail == "old failure"
+    else:
+        assert health.reason is None
+        assert health.detail == ""
+    assert auth_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
     ("probe_result", "resolve_error", "expected_status", "expected_reason"),
     [
         (("accepted", ""), None, AuthHealthStatus.HEALTHY, None),
