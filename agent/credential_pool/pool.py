@@ -867,6 +867,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             tokens["refresh_token"] = entry.refresh_token
         if entry.last_refresh:
             state["last_refresh"] = entry.last_refresh
+        # Codex pool rotations bypass _save_codex_tokens. Only an accepted, live pair supersedes the error.
+        if (self.provider == "openai-codex" and entry.last_status != STATUS_DEAD
+                and auth_mod._nonempty_str(entry.access_token) and auth_mod._nonempty_str(entry.refresh_token)):
+            state.pop("last_auth_error", None)
         return True
 
     # ---- refresh -----------------------------------------------------------
