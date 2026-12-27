@@ -230,14 +230,14 @@ def test_codex_health_checks_independent_login_after_singleton_quarantine(
 
 
 @pytest.mark.parametrize("private_pool", [False, True], ids=["private-singleton", "private-pool"])
-@pytest.mark.parametrize("pooled", [False, True], ids=["sign-in", "auth-add"])
-def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, pooled, private_pool):
+@pytest.mark.parametrize("login_path", ["sign-in", "auth-add", "auth-add-after-401"])
+def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, login_path, private_pool):
     """One root sign-in should recover a running borrower on the next file poll (#175640)."""
     from agent.runtime_scope import bind_profile_scope
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    root = tmp_path / ".hermes"
+    root = tmp_path / "root"
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
     borrower, private = (root / "profiles" / name for name in ("work", "private"))
@@ -245,6 +245,8 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
         home.mkdir(parents=True)
     provider = "openai-codex"
     rejected = {"tokens": {}, "last_auth_error": {"relogin_required": True, "message": "old rejection"}}
+    if login_path == "auth-add-after-401":
+        rejected = {"tokens": {"access_token": "old-at", "refresh_token": "old-rt"}}
     root_file = root / "auth.json"
     root_file.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
     owned = {"access_token": "private-at", "refresh_token": "private-rt"}
@@ -259,17 +261,29 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
         with bind_profile_scope(home):
             return next(h for h in snapshot_provider_auth_health() if h.provider == provider)
 
-    assert codex_health(borrower).reason is StaleReason.REFRESH_REJECTED
+    if login_path == "auth-add-after-401":
+        with bind_profile_scope(borrower):
+            report_provider_auth_failure(provider, "HTTP 401")
+    else:
+        assert codex_health(borrower).reason is StaleReason.REFRESH_REJECTED
     with bind_profile_scope(private):
         report_provider_auth_failure(provider, "HTTP 401")
 
     tokens = {"access_token": "new-at", "refresh_token": "new-rt"}
     login = {"providers": {provider: {"tokens": tokens}}}
-    if pooled:
+    if login_path != "sign-in":
         row = {"id": "new", "auth_type": "oauth", "source": "manual:device_code", **tokens}
         login = {"providers": {provider: rejected}, "credential_pool": {provider: [row]}}
 
     def polls():
+        if login_path == "auth-add-after-401":
+            # Loading the pool seeds a mirror without changing the rejected login.
+            from agent.credential_pool import load_pool
+
+            with bind_profile_scope(root):
+                load_pool(provider)
+            yield False
+            assert codex_health(borrower).reason is StaleReason.API_REJECTED_401
         root_file.write_text(json.dumps(login), encoding="utf-8")
         yield False
         yield True

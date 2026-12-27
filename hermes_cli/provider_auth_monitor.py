@@ -312,6 +312,25 @@ def _read_json_dict(path: Path) -> dict[str, object]:
         return {}
 
 
+def _codex_login_material(home: Path, root: Path, state: object, rows: object) -> tuple[object, object]:
+    """Track logins available to this profile without mistaking pool seeding for sign-in."""
+    from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+    from hermes_cli.auth_codex import _pool_entries
+
+    pair = _credential_token_pair(state.get("tokens") if isinstance(state, dict) else None)
+    # Private rows or a complete private login shadow the shared credentials.
+    # Otherwise auth add can replace a rejected root pair in the pool alone.
+    if root != home and not (isinstance(rows, list) and rows) and not all(map(_nonempty_str, pair)):
+        shared = _read_json_dict(root / "auth.json")
+        if not isinstance(state, dict):
+            state = _provider_state_in(shared, "openai-codex")
+            pair = _credential_token_pair(state.get("tokens") if state else None)
+        rows = _pool_entries(shared, "openai-codex")
+    if isinstance(rows, list) and all(map(_nonempty_str, pair)):
+        rows = [row for row in rows if _credential_token_pair(row) != pair]
+    return state, rows
+
+
 def _all_provider_fingerprints(home: Path) -> dict[str, str]:
     from hermes_constants import get_default_hermes_root
 
@@ -335,19 +354,8 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
     for p in WATCHED_OAUTH_PROVIDERS:
         state = providers_map.get(p)
         rows = pools_map.get(p)
-        # As in pool seeding, a profile with its own rows does not borrow
-        # the root singleton. Its 401 must survive an unrelated root sign-in.
-        if p == "openai-codex" and root != home and not (isinstance(rows, list) and rows):
-            from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
-            from hermes_cli.auth_codex import _pool_entries
-
-            shared = _read_json_dict(root / "auth.json")
-            if not isinstance(state, dict):
-                state = _provider_state_in(shared, p)
-            tokens = state.get("tokens") if isinstance(state, dict) else None
-            has_login = all(_nonempty_str(t) for t in _credential_token_pair(tokens))
-            if not has_login:
-                rows = _pool_entries(shared, p)
+        if p == "openai-codex":
+            state, rows = _codex_login_material(home, root, state, rows)
         base = _sha256_json({
             "provider": _mat(state),
             "pool": [{k: r.get(k) for k in _MATERIAL_KEYS if k in r} for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)],
