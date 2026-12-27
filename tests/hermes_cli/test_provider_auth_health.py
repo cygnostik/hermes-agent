@@ -229,8 +229,9 @@ def test_codex_health_checks_independent_login_after_singleton_quarantine(
     assert (root_file.read_bytes(), profile_file.read_bytes()) == before
 
 
+@pytest.mark.parametrize("private_pool", [False, True], ids=["private-singleton", "private-pool"])
 @pytest.mark.parametrize("pooled", [False, True], ids=["sign-in", "auth-add"])
-def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, pooled):
+def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, pooled, private_pool):
     """One root sign-in should recover a running borrower on the next file poll (#175640)."""
     from agent.runtime_scope import bind_profile_scope
 
@@ -246,8 +247,13 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
     rejected = {"tokens": {}, "last_auth_error": {"relogin_required": True, "message": "old rejection"}}
     root_file = root / "auth.json"
     root_file.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
-    owned = {"tokens": {"access_token": "private-at", "refresh_token": "private-rt"}}
-    (private / "auth.json").write_text(json.dumps({"providers": {provider: owned}}), encoding="utf-8")
+    owned = {"access_token": "private-at", "refresh_token": "private-rt"}
+    store = {"providers": {provider: {"tokens": owned}}}
+    if private_pool:
+        row = {"id": "private", "auth_type": "oauth", "source": "manual:device_code", **owned}
+        store = {"credential_pool": {provider: [row]}}
+    private_file = private / "auth.json"
+    private_file.write_text(json.dumps(store), encoding="utf-8")
 
     def codex_health(home):
         with bind_profile_scope(home):
@@ -273,6 +279,7 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
         mon._monitor_loop(stop)
     assert codex_health(borrower).status is AuthHealthStatus.HEALTHY
     assert codex_health(private).reason is StaleReason.API_REJECTED_401
+    assert json.loads(private_file.read_text(encoding="utf-8")) == store
 
 
 @pytest.mark.parametrize(

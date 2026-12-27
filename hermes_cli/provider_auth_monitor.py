@@ -335,18 +335,18 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
     for p in WATCHED_OAUTH_PROVIDERS:
         state = providers_map.get(p)
         rows = pools_map.get(p)
-        if p == "openai-codex" and root != home:
+        # As in pool seeding, a profile with its own rows does not borrow
+        # the root singleton. Its 401 must survive an unrelated root sign-in.
+        if p == "openai-codex" and root != home and not (isinstance(rows, list) and rows):
             from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
             from hermes_cli.auth_codex import _pool_entries
 
-            # A root login can change the credential of a running profile without
-            # touching its files. A private login's live 401 must survive that change.
             shared = _read_json_dict(root / "auth.json")
             if not isinstance(state, dict):
                 state = _provider_state_in(shared, p)
             tokens = state.get("tokens") if isinstance(state, dict) else None
             has_login = all(_nonempty_str(t) for t in _credential_token_pair(tokens))
-            if not has_login and not (isinstance(rows, list) and rows):
+            if not has_login:
                 rows = _pool_entries(shared, p)
         base = _sha256_json({
             "provider": _mat(state),
