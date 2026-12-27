@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -155,6 +156,109 @@ def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_
     assert [entry.id for entry in pool.entries()] == ["manual"]
     assert pool.entries()[0].last_status == STATUS_DEAD
     assert pool.select() is None
+
+
+@pytest.mark.parametrize("layout", ["singleton", "with-pool-mirror", "with-manual-alias"])
+def test_borrowed_codex_rejection_and_relogin_follow_the_root(tmp_path, monkeypatch, layout):
+    """A borrower must neither keep selecting the rejected grant nor shadow the next root login."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli import auth
+    from hermes_cli.provider_auth_health import AuthHealthStatus, evaluate_provider_auth_health
+
+    root = tmp_path / "root"
+    borrower = root / "profiles" / "work"
+    borrower.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    provider = "openai-codex"
+    old = {"access_token": _codex_jwt("a", "first", time.time() + 3600), "refresh_token": "old-rt"}
+    fresh = {"access_token": _codex_jwt("a", "second", time.time() + 3600), "refresh_token": "new-rt"}
+    if layout == "with-manual-alias":
+        _write_codex_store(root, old, old)
+    else:
+        auth._save_codex_tokens(old)
+    if layout == "with-pool-mirror":
+        load_pool(provider)
+
+    attempts = []
+
+    def reject(*args, **kwargs):
+        attempts.append(True)
+        raise auth.AuthError("Expired", provider=provider, code="invalid_grant", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", reject)
+    with bind_profile_scope(borrower):
+        pool = load_pool(provider)
+        assert pool.select().access_token == old["access_token"]
+        sibling = load_pool(provider)
+        assert pool.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert pool.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert sibling.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert len(attempts) == 1
+        assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.STALE
+        assert load_pool(provider).select() is None
+        assert provider not in auth._load_auth_store().get("providers", {})
+
+    assert auth.get_provider_auth_state(provider)["last_auth_error"]["relogin_required"] is True
+    auth._save_codex_tokens(fresh)
+    with bind_profile_scope(borrower):
+        assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.HEALTHY
+        assert load_pool(provider).select().access_token == fresh["access_token"]
+
+
+def test_late_codex_401_adopts_new_root_login_without_refresh(tmp_path, monkeypatch):
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli import auth
+
+    root = tmp_path / "root"
+    borrower = root / "profiles" / "work"
+    borrower.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    old = {"access_token": _codex_jwt("a", "old", time.time() + 3600), "refresh_token": "old-rt"}
+    fresh = {"access_token": _codex_jwt("a", "new", time.time() + 3600), "refresh_token": "new-rt"}
+    auth._save_codex_tokens(old)
+    with bind_profile_scope(borrower):
+        pool = load_pool("openai-codex")
+        previous = pool.select()
+    auth._save_codex_tokens(fresh)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The late 401 belongs to the previous login")
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", unexpected)
+    with bind_profile_scope(borrower):
+        result = pool.try_refresh_matching(api_key_hint=previous.access_token, credential_id=previous.id)
+        assert result.access_token == fresh["access_token"]
+
+
+def test_pool_skips_codex_grant_already_rejected_during_health_check(tmp_path, monkeypatch):
+    from hermes_cli import auth, auth_codex
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    monkeypatch.setattr(auth_codex, "_TERMINALLY_REJECTED_CODEX_GRANTS", set())
+    old = {"access_token": _codex_jwt("a", "old", time.time() - 3600), "refresh_token": "spent"}
+    fresh = {"access_token": _codex_jwt("b", "new", time.time() + 3600), "refresh_token": "new"}
+    auth._save_codex_tokens(old)
+    attempts = []
+
+    def reject(*args, **kwargs):
+        attempts.append(True)
+        raise auth.AuthError("Expired", provider="openai-codex", code="invalid_grant", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", reject)
+    with pytest.raises(auth.AuthError, match="Expired"):
+        auth.resolve_codex_runtime_credentials()
+
+    # auth add can keep the old device row alongside a working manual login.
+    _write_codex_store(home, old, fresh)
+    assert load_pool("openai-codex").select().access_token == fresh["access_token"]
+    assert len(attempts) == 1
+
 
 def _expired_invoke_jwt() -> str:
     def _part(payload: dict) -> str:

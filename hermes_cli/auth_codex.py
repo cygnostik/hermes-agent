@@ -1249,20 +1249,20 @@ def _pool_codex_credential(exclude_access_tokens: Collection[str] = ()) -> tuple
 
 def _codex_singleton_is_refreshable() -> bool:
     """True when the stored singleton has a refresh grant runtime has not terminally rejected."""
-    from hermes_cli.auth import _load_auth_store, _load_provider_state, _nonempty_str
+    from hermes_cli.auth import _load_auth_store, _load_provider_state
     try:
         raw = (_load_provider_state(_load_auth_store(), "openai-codex") or {}).get("tokens")
     except (OSError, ValueError, AuthError):
         return False
-    if not isinstance(raw, dict) or not _nonempty_str(raw.get("refresh_token")):
-        return False
-    return _refresh_grant_fingerprint(raw.get("refresh_token")) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+    return isinstance(raw, dict) and _codex_grant_is_refreshable(raw.get("refresh_token"))
 
 
-def _pool_row_is_refreshable(entry: dict[str, Any]) -> bool:
+def _codex_grant_is_refreshable(refresh_token: Any) -> bool:
+    """A grant rejected by the singleton stays rejected when mirrored in the pool."""
     from hermes_cli.auth import _nonempty_str
-    rt = entry.get("refresh_token")
-    return _nonempty_str(rt) and _refresh_grant_fingerprint(rt) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+
+    return _nonempty_str(refresh_token) and _refresh_grant_fingerprint(refresh_token) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+
 
 def resolve_codex_catalog_credentials() -> tuple[str, str]:
     """``(access_token, base_url)`` for read-only model-catalog discovery; ``("", "")`` when none.
@@ -1311,7 +1311,7 @@ def resolve_codex_catalog_credentials() -> tuple[str, str]:
     # When the expired primary pool row can still refresh, direct runtime resolution refreshes
     # and selects it — so do not advertise another account's gated models in its place.
     if primary[0] and primary_source == "credential_pool" and any(
-        _stripped(e.get("access_token")) == primary[0] and _pool_row_is_refreshable(e)
+        _stripped(e.get("access_token")) == primary[0] and _codex_grant_is_refreshable(e.get("refresh_token"))
         for e in non_cooling
     ):
         return primary
