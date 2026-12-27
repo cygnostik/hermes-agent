@@ -83,8 +83,9 @@ export const deOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: 'Autorisierungscode oder Callback-URL einfügen',
   reopenAuthPage: 'Autorisierungsseite erneut öffnen',
   waitingAuthorize: 'Warten auf Ihre Autorisierung…',
+  terminalOn: machine => `Auf ${machine} ausführen`,
   externalPending: provider =>
-    `${provider} meldet sich über seine eigene CLI an. Führen Sie diesen Befehl in einem Terminal aus, kehren Sie dann zurück und wählen Sie „Ich habe mich angemeldet“:`,
+    `Melden Sie sich mit diesem Terminalbefehl bei ${provider} an und wählen Sie dann „Ich habe mich angemeldet“.`,
   qwenOAuthDiscontinued:
     'Die Qwen-OAuth-Anmeldung wurde eingestellt. Führen Sie diesen Befehl in einem Terminal aus, wählen Sie einen Qwen-Anbieter mit API-Schlüssel, kehren Sie dann zurück und wählen Sie „Ich habe mich angemeldet“:',
   signedIn: 'Ich habe mich angemeldet',

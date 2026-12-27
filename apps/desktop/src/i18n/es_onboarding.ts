@@ -82,8 +82,9 @@ export const esOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: 'Pegar código de autorización o URL de callback',
   reopenAuthPage: 'Volver a abrir página de autorización',
   waitingAuthorize: 'Esperando tu autorización...',
+  terminalOn: machine => `Ejecutar en ${machine}`,
   externalPending: provider =>
-    `${provider} inicia sesión con su propia CLI. Ejecuta este comando en una terminal y luego vuelve y elige "Ya inicié sesión":`,
+    `Inicia sesión en ${provider} con este comando de terminal y luego elige "Ya inicié sesión".`,
   qwenOAuthDiscontinued:
     'El inicio de sesión OAuth de Qwen se ha discontinuado. Ejecuta este comando en una terminal, elige un proveedor de Qwen con clave de API y luego vuelve y elige "Ya inicié sesión":',
   signedIn: 'Ya inicié sesión',

@@ -46,7 +46,7 @@ import { setMainModelAssignment } from '@/store/model-assignment'
 import { dismissNotification, notify, notifyError } from '@/store/notifications'
 import { $setupGuidePhase } from '@/store/onboarding-phase'
 import { afterOnboardingSurfaceClear, onboardingSurfaceOpen } from '@/store/onboarding-presence'
-import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding-scope'
+import { captureOnboardingScope, externalSignInStep, type OnboardingScope } from '@/store/onboarding-scope'
 import { requestRoute } from '@/store/recovery-requests'
 import { setModelPickerOpen } from '@/store/session'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
@@ -89,7 +89,7 @@ export type OnboardingFlow =
   | { code: string; provider: OAuthProvider; start: PkceStart; status: 'awaiting_user' }
   | { copied: boolean; provider: OAuthProvider; start: DeviceStart; status: 'polling' }
   | { provider: OAuthProvider; start: OAuthStartResponse; status: 'submitting' }
-  | { copied: boolean; provider: OAuthProvider; status: 'external_pending' }
+  | { copied: boolean; provider: OAuthProvider; status: 'external_pending'; terminal?: string }
   | CliLoginFlow
   // Another account (or one signed in again) joined the provider's pool; no model step follows.
   | { account: string; provider: OAuthProvider; status: 'cli_account_done' }
@@ -1164,7 +1164,7 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
       return
     }
 
-    setFlow({ status: 'external_pending', provider, copied: false })
+    setFlow(externalSignInStep(provider, ctx.scope))
 
     return
   }

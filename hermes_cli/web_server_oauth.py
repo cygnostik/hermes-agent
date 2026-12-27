@@ -214,13 +214,14 @@ def _external_process_cli_command(provider_id: str, default: str) -> str:
 
 
 def _scoped_card(entry: dict[str, Any]) -> dict[str, Any]:
-    """A curated card rendered in the caller's profile scope: a discontinued login's command is its remedy,
-    ``hermes [-p <profile> ]model``, which must change THIS profile's model, not the sticky one."""
-    from agent.turn_failure_copy import discontinued_login_remedy, oauth_relogin_command
+    """External Hermes commands must act on the requested profile, not the terminal's sticky one.
+    Leave provider-owned commands such as ``claude setup-token`` alone."""
+    from hermes_constants import profile_cli_selector
 
     card = dict(entry)
-    if discontinued_login_remedy(card["id"]):
-        card["cli_command"] = oauth_relogin_command(card["id"])
+    command = card["cli_command"]
+    if card["flow"] == "external" and command.startswith("hermes "):
+        card["cli_command"] = f"hermes {profile_cli_selector()}{command.removeprefix('hermes ')}"
     return card
 
 

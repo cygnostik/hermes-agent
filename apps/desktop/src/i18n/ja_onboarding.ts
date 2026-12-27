@@ -65,8 +65,9 @@ export const jaOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: '認証コードまたはコールバック URL を貼り付け',
   reopenAuthPage: '認証ページを再度開く',
   waitingAuthorize: '承認を待っています...',
+  terminalOn: machine => `${machine} で実行`,
   externalPending: provider =>
-    `${provider} は独自の CLI からサインインします。ターミナルでこのコマンドを実行してから、戻って「サインインしました」を選択してください:`,
+    `ターミナルでこのコマンドを実行して ${provider} にサインインし、「サインインしました」を選択してください。`,
   qwenOAuthDiscontinued:
     'Qwen OAuth サインインは提供終了しました。ターミナルでこのコマンドを実行し、API キーを使う Qwen プロバイダーを選んでから、戻って「サインインしました」を選択してください:',
   signedIn: 'サインインしました',

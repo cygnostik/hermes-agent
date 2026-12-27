@@ -174,6 +174,19 @@ def _anthropic_card():
     return {p["id"]: p for p in resp.json()["providers"]}["anthropic"]
 
 
+def test_external_login_uses_the_requested_profile(tmp_path, monkeypatch):
+    """An SSH login must not follow the host terminal's sticky profile (#177252)."""
+    _make_profile_home(tmp_path, monkeypatch)
+    (tmp_path / "active_profile").write_text("coder", encoding="utf-8")
+
+    for profile in ("coder", "default"):
+        resp = client.get("/api/providers/oauth", params={"profile": profile}, headers=HEADERS)
+        assert resp.status_code == 200, resp.text
+        cards = {card["id"]: card for card in resp.json()["providers"]}
+        assert cards["anthropic"]["cli_command"] == f"hermes -p {profile} auth add anthropic"
+        assert cards["claude-code"]["cli_command"] == "claude setup-token"
+
+
 def test_anthropic_card_connected_by_pool_only_login(tmp_path, monkeypatch):
     """`hermes auth add anthropic` writes only the pool: the card must read Connected (#130480),
     even between refreshes when the stored access token has lapsed but a refresh token remains.

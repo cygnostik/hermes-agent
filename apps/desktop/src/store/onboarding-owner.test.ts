@@ -6,10 +6,13 @@ import { setEnvVar } from '@/api/config'
 import type { HermesApiRequest } from '@/global'
 import { makeOAuthProvider } from '@/test/oauth-provider'
 
+import { $connectionsRegistry } from './connection-registry-state'
 import {
   $desktopOnboarding,
   closeManualOnboarding,
+  copyExternalCommand,
   type OnboardingContext,
+  recheckExternalSignin,
   saveOnboardingLocalEndpoint,
   setOnboardingCode,
   setOnboardingModel,
@@ -27,6 +30,11 @@ vi.mock('@/store/gateway', async importOriginal => ({
 }))
 
 const owner = { connectionId: 'athena', profile: 'leverage-ai' }
+const legacyExternal = {
+  ...makeOAuthProvider('anthropic'),
+  flow: 'external' as const,
+  cli_command: 'hermes auth add anthropic'
+}
 const requests: HermesApiRequest[] = []
 let authFlow: 'device_code' | 'pkce'
 // The sign-in long-poll asks at once, so a test that cancels a waiting flow keeps it pending.
@@ -35,6 +43,7 @@ let deferStart: (() => Promise<void>) | undefined
 
 beforeEach(() => {
   vi.useFakeTimers()
+  gatewayMocks.requestGatewayForAgent.mockClear()
   authFlow = 'device_code'
   pollStatus = 'approved'
   deferStart = undefined
@@ -90,6 +99,7 @@ beforeEach(() => {
 
 afterEach(() => {
   closeManualOnboarding()
+  $connectionsRegistry.set(null)
   setApiRequestConnection(null)
   setApiRequestProfile(null)
   vi.useRealTimers()
@@ -112,11 +122,11 @@ function switchForeground() {
   setApiRequestProfile('default')
 }
 
-function expectOwnerRequests() {
+function expectOwnerRequests(target = owner) {
   expect(requests.length).toBeGreaterThan(0)
 
   for (const request of requests) {
-    expect(request).toMatchObject(owner)
+    expect(request).toMatchObject(target)
   }
 }
 
@@ -177,6 +187,69 @@ it('cancels a late OAuth start on its retired owner, not a newly opened flow', a
   expect(requests.at(-1)).toMatchObject({ ...owner, method: 'DELETE' })
   expect($desktopOnboarding.get().targetScope).toEqual({ connectionId: 'local', profile: 'default' })
   expect($desktopOnboarding.get().flow.status).toBe('idle')
+})
+
+it.each([
+  [owner.profile, undefined],
+  ['default', undefined],
+  ['default', 'pinned']
+] as const)('keeps external sign-in on its SSH owner (profile: %s, pin: %s)', async (profile, remoteProfile) => {
+  const target = { ...owner, profile }
+  const writeClipboard = vi.fn(async () => true)
+  Object.assign(window.hermesDesktop, {
+    writeClipboard,
+    getConnectionFor: async () => ({ sharedRemote: !remoteProfile })
+  })
+  $connectionsRegistry.set({
+    version: 2,
+    primary: 'local',
+    secureTokenStorage: true,
+    connections: [
+      { id: owner.connectionId, kind: 'ssh', label: 'Studio', remoteProfile, tokenPreview: null, tokenSet: false }
+    ]
+  })
+  startManualProviderOAuth('anthropic', target)
+  const scope = $desktopOnboarding.get().targetScope!
+  switchForeground()
+  const ctx: OnboardingContext = {
+    scope,
+    requestGateway: (method, params) => requestOnboardingGateway(scope, method, params)
+  }
+  await startProviderOAuth(legacyExternal, ctx)
+
+  const command = `hermes -p ${remoteProfile ?? profile} auth add anthropic`
+  expect($desktopOnboarding.get().flow).toMatchObject({
+    status: 'external_pending',
+    terminal: `Run on Studio · ${remoteProfile ?? profile}`,
+    provider: { cli_command: command }
+  })
+  await copyExternalCommand()
+  expect(writeClipboard).toHaveBeenCalledWith(command)
+  await recheckExternalSignin(ctx)
+  expect(gatewayMocks.requestGatewayForAgent).toHaveBeenCalledWith(
+    owner.connectionId,
+    profile,
+    'setup.runtime_check',
+    remoteProfile ? { provider: 'anthropic' } : { profile, provider: 'anthropic' }
+  )
+  expectOwnerRequests(target)
+})
+
+it('keeps an already scoped command from the gateway intact', async () => {
+  const command = 'hermes -p pinned auth add anthropic'
+  await startProviderOAuth({ ...legacyExternal, cli_command: command }, { ...beginContext(), scope: owner })
+  expect($desktopOnboarding.get().flow).toMatchObject({
+    status: 'external_pending',
+    provider: { cli_command: command }
+  })
+})
+
+it.each([false, true])('never offers a bare command with a missing SSH owner (registry loaded: %s)', async loaded => {
+  if (loaded) {
+    $connectionsRegistry.set({ version: 2, primary: 'local', secureTokenStorage: true, connections: [] })
+  }
+  await startProviderOAuth(legacyExternal, { ...beginContext(), scope: owner })
+  expect($desktopOnboarding.get().flow.status).toBe('error')
 })
 
 it('pins local-endpoint validation and persistence to the setup owner', async () => {

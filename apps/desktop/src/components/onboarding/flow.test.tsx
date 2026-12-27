@@ -3,11 +3,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesApi from '@/hermes'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import {
   $desktopOnboarding,
   type DesktopOnboardingState,
   type OnboardingContext,
-  startCliSignIn
+  startCliSignIn,
+  startProviderOAuth
 } from '@/store/onboarding'
 import { makeOAuthProvider } from '@/test/oauth-provider'
 
@@ -81,6 +83,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  $connectionsRegistry.set(null)
   $desktopOnboarding.set({ ...confirmingModelState(), configured: null, flow: { status: 'idle' } })
 })
 
@@ -169,7 +172,9 @@ describe('ConfirmingModelPanel sign-in result', () => {
     render(<Harness />)
 
     expect(screen.getByText('ChatGPT or Codex Subscription connected')).toBeTruthy()
-    expect(screen.getByText("Your default model wasn't changed. New models are ready in the model picker.")).toBeTruthy()
+    expect(
+      screen.getByText("Your default model wasn't changed. New models are ready in the model picker.")
+    ).toBeTruthy()
     expect(screen.getByText('claude-opus-5-6')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Done' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Begin' })).toBeNull()
@@ -179,26 +184,40 @@ describe('ConfirmingModelPanel sign-in result', () => {
 describe('external CLI sign-in step', () => {
   const longCommand = '/Users/someone/.nvm/current/bin/claude auth login'
 
-  beforeEach(() => {
-    $desktopOnboarding.set({
-      ...confirmingModelState(),
-      flow: {
-        copied: false,
-        provider: {
-          cli_command: longCommand,
-          docs_url: '',
-          flow: 'external',
-          id: 'claude-subscription-directsdk-experimental',
-          name: 'Claude Subscription DirectSDK (Experimental)',
-          status: { logged_in: false }
-        },
-        status: 'external_pending'
-      }
+  async function openExternalCommand(label: string, cliLogin = false) {
+    const scope = { connectionId: 'ssh-1', profile: 'work' }
+    $connectionsRegistry.set({
+      version: 2,
+      primary: 'local',
+      secureTokenStorage: true,
+      connections: [
+        {
+          id: 'ssh-1',
+          kind: 'ssh',
+          host: 'internal',
+          remoteProfile: 'work',
+          label,
+          tokenPreview: '...abcdef',
+          tokenSet: true
+        }
+      ]
     })
-  })
-
-  it('keeps the command selectable and the Copy and continue actions rendered', () => {
+    await startProviderOAuth(
+      {
+        ...makeOAuthProvider('claude-subscription-directsdk-experimental'),
+        cli_command: longCommand,
+        cli_login: cliLogin ? { accounts: true } : undefined,
+        flow: 'external'
+      },
+      { ...ctx, scope }
+    )
     render(<Harness />)
+  }
+
+  it('names the terminal host and keeps the provider command unchanged', async () => {
+    await openExternalCommand('Studio')
+    expect(screen.getByText(/Studio.*work/)).toBeTruthy()
+    expect(screen.queryByText(/ssh-1/)).toBeNull()
 
     const command = screen.getByText(longCommand, { exact: false }).closest('code')
 
@@ -208,6 +227,29 @@ describe('external CLI sign-in step', () => {
     expect(selectable?.textContent).toBe(longCommand)
     expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy()
     expect(screen.getByRole('button', { name: "I've signed in" })).toBeTruthy()
+  })
+
+  it('keeps the same host on the run-it-yourself alternative', async () => {
+    await openExternalCommand('Studio', true)
+    fireEvent.click(screen.getByText(/Prefer the terminal/))
+    expect(screen.getByText(/Studio.*work/)).toBeTruthy()
+    expect(screen.getByText(longCommand)).toBeTruthy()
+  })
+
+  it.each([
+    'ssh-1',
+    'internal',
+    'internal 2',
+    'internal (work)',
+    'internal (work) 2',
+    'user@host',
+    '10.0.0.1',
+    'https://example.org/?token=secret',
+    '...abcdef'
+  ])('does not present %s as the machine name', async label => {
+    await openExternalCommand(label)
+    expect(screen.getByText(/Remote machine.*work/)).toBeTruthy()
+    expect(screen.queryByText(label, { exact: false })).toBeNull()
   })
 })
 
@@ -239,7 +281,7 @@ describe('discontinued Qwen OAuth sign-in step', () => {
 })
 
 describe('a failed CLI account sign-in', () => {
-  it('Try again signs the same account in again, never the profile\'s own login', async () => {
+  it("Try again signs the same account in again, never the profile's own login", async () => {
     const starts: unknown[] = []
     const claude = {
       ...makeOAuthProvider('claude-cli', 'Claude'),
@@ -254,7 +296,13 @@ describe('a failed CLI account sign-in', () => {
           if (path.endsWith('/start')) {
             starts.push(body)
 
-            return { account: (body as { account: string }).account, expires_in: 900, flow: 'cli_login', poll_interval: 1, session_id: `s${starts.length}` }
+            return {
+              account: (body as { account: string }).account,
+              expires_in: 900,
+              flow: 'cli_login',
+              poll_interval: 1,
+              session_id: `s${starts.length}`
+            }
           }
 
           if (path.includes('/poll/')) {

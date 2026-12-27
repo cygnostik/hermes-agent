@@ -70,6 +70,7 @@ interface MachineNameConnection {
   host?: null | string
   id: string
   label?: null | string
+  remoteProfile?: null | string
   url?: null | string
 }
 
@@ -96,7 +97,8 @@ export function connectionMachineName({
   sources?: readonly MachineNameSource[]
 }): string | undefined {
   const registered = connections?.find(connection => connection.id === connectionId)
-  const label = registered?.label ?? sources?.find(source => source.connectionId === connectionId)?.label ?? fallbackLabel
+  const label =
+    registered?.label ?? sources?.find(source => source.connectionId === connectionId)?.label ?? fallbackLabel
 
   const trimmed = label?.trim()
 
@@ -105,10 +107,13 @@ export function connectionMachineName({
   }
 
   const parsed = registered?.url && URL.canParse(registered.url) ? new URL(registered.url) : null
-  const addresses = [parsed?.host, parsed?.hostname, registered?.host, isActiveConnection ? browserHost : ''].filter(
+  // Saved SSH connections can generate "host (profile)" and add a collision suffix.
+  const host = registered?.host
+  const pinned = host && registered.remoteProfile ? `${host} (${registered.remoteProfile})` : ''
+  const addresses = [parsed?.host, parsed?.hostname, host, pinned, isActiveConnection ? browserHost : ''].filter(
     (value): value is string => Boolean(value)
   )
-  const lowered = trimmed.toLowerCase()
+  const lowered = trimmed.toLowerCase().replace(/ \d+$/, '')
 
   return addresses.some(address => address.trim().toLowerCase() === lowered) ? undefined : label
 }

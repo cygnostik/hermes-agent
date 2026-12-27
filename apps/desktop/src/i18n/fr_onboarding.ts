@@ -83,8 +83,9 @@ export const frOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: "Coller le code d'autorisation ou l'URL de rappel",
   reopenAuthPage: "Rouvrir la page d'autorisation",
   waitingAuthorize: 'En attente de votre autorisation...',
+  terminalOn: machine => `Exécuter sur ${machine}`,
   externalPending: provider =>
-    `${provider} se connecte via sa propre CLI. Exécutez cette commande dans un terminal, puis revenez et choisissez « Je me suis connecté » :`,
+    `Connectez-vous à ${provider} avec cette commande dans un terminal, puis choisissez « Je me suis connecté ».`,
   qwenOAuthDiscontinued:
     'La connexion OAuth de Qwen a été abandonnée. Exécutez cette commande dans un terminal, choisissez un fournisseur Qwen avec clé API, puis revenez et choisissez « Je me suis connecté » :',
   signedIn: 'Je me suis connecté',

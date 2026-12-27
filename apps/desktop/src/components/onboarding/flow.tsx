@@ -143,7 +143,7 @@ export function FlowPanel({
             ? t.onboarding.qwenOAuthDiscontinued
             : t.onboarding.externalPending(title)}
         </p>
-        <CodeBlock copied={flow.copied} onCopy={() => void copyExternalCommand()} text={flow.provider.cli_command} />
+        <ExternalCommand flow={flow} />
         <FlowFooter
           left={
             flow.provider.docs_url ? (
@@ -212,11 +212,7 @@ function cliSignInStep(
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer select-none">{c.runYourself}</summary>
           <div className="mt-2 grid gap-2">
-            <CodeBlock
-              copied={flow.copied}
-              onCopy={() => void copyExternalCommand()}
-              text={flow.provider.cli_command}
-            />
+            <ExternalCommand flow={flow} />
             <Button className="justify-self-end" onClick={() => void recheckExternalSignin(ctx)} variant="outline">
               {t.onboarding.signedIn}
             </Button>
@@ -339,18 +335,21 @@ export function DeviceCode({ code, copied, onCopy }: { code: string; copied: boo
   )
 }
 
-function CodeBlock({ copied, onCopy, text }: { copied: boolean; onCopy: () => void; text: string }) {
+function ExternalCommand({ flow }: { flow: Extract<OnboardingFlow, { status: 'external_pending' }> }) {
   const { t } = useI18n()
 
   return (
-    <div className="flex items-center justify-between gap-3 rounded-md border border-(--stroke-nous) px-3 py-2">
-      <code className="min-w-0 flex-1 break-all font-mono text-sm">
-        <span className="mr-2 select-none text-muted-foreground">$</span>
-        <span data-selectable-text="true">{text}</span>
-      </code>
-      <Button onClick={onCopy} size="sm" variant="outline">
-        {copied ? t.common.copied : t.onboarding.copy}
-      </Button>
+    <div className="grid min-w-0 gap-1.5">
+      {flow.terminal ? <p className="text-sm font-medium wrap-break-word">{flow.terminal}</p> : null}
+      <div className="flex items-center justify-between gap-3 rounded-md border border-(--stroke-nous) px-3 py-2">
+        <code className="min-w-0 flex-1 break-all font-mono text-sm">
+          <span className="mr-2 select-none text-muted-foreground">$</span>
+          <span data-selectable-text="true">{flow.provider.cli_command}</span>
+        </code>
+        <Button onClick={() => void copyExternalCommand()} size="sm" variant="outline">
+          {flow.copied ? t.common.copied : t.onboarding.copy}
+        </Button>
+      </div>
     </div>
   )
 }

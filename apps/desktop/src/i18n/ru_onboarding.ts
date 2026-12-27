@@ -62,8 +62,9 @@ export const ruOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: 'Вставьте код авторизации или callback URL',
   reopenAuthPage: 'Открыть страницу авторизации снова',
   waitingAuthorize: 'Ждём вашей авторизации...',
+  terminalOn: machine => `Выполнить на ${machine}`,
   externalPending: provider =>
-    `${provider} входит через собственный CLI. Выполните эту команду в терминале, затем вернитесь и выберите «Я вошёл»:`,
+    `Войдите в ${provider} с помощью этой команды в терминале, затем выберите «Я вошёл».`,
   qwenOAuthDiscontinued:
     'Вход Qwen через OAuth больше не поддерживается. Выполните эту команду в терминале, выберите провайдера Qwen с API-ключом, затем вернитесь и выберите «Я вошёл»:',
   signedIn: 'Я вошёл',

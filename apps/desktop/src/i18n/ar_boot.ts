@@ -367,8 +367,9 @@ export const arBoot = {
     pasteAuthCode: 'ألصق رمز التفويض أو عنوان URL لإعادة التوجيه',
     reopenAuthPage: 'إعادة فتح صفحة التفويض',
     waitingAuthorize: 'بانتظار التفويض...',
+    terminalOn: machine => `شغّل الأمر على ${machine}`,
     externalPending: provider =>
-      `${provider} يسجل الدخول عبر أداة سطر الأوامر الخاصة به. شغّل هذا الأمر في الطرفية، ثم عد واختر "سجلت الدخول":`,
+      `سجّل الدخول إلى ${provider} باستخدام هذا الأمر في الطرفية، ثم اختر "سجلت الدخول".`,
     qwenOAuthDiscontinued:
       'تم إيقاف تسجيل الدخول إلى Qwen عبر OAuth. شغّل هذا الأمر في الطرفية، واختر موفّر Qwen يستخدم مفتاح API، ثم عد واختر "سجلت الدخول":',
     signedIn: 'سجلت الدخول',

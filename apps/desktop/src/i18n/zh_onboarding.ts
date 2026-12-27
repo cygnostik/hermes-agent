@@ -60,7 +60,8 @@ export const zhOnboarding: TranslationOverrides['onboarding'] = {
   pasteAuthCode: '粘贴授权码或回调 URL',
   reopenAuthPage: '重新打开授权页面',
   waitingAuthorize: '等待你授权...',
-  externalPending: provider => `${provider} 通过自己的 CLI 登录。请在终端运行此命令，然后回来选择“我已登录”：`,
+  terminalOn: machine => `在 ${machine} 上运行`,
+  externalPending: provider => `在终端运行此命令登录 ${provider}，然后选择“我已登录”。`,
   qwenOAuthDiscontinued:
     'Qwen OAuth 登录已停用。请在终端运行此命令，选择使用 API 密钥的 Qwen 提供商，然后回来选择“我已登录”：',
   signedIn: '我已登录',
