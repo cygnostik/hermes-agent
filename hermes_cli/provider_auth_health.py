@@ -193,15 +193,18 @@ def _load_anthropic_owned_state() -> tuple[Any, Optional[dict[str, Any]], list[A
     """Single-pass load of Hermes-owned Anthropic OAuth credentials (excludes borrowed ``claude_code``)."""
     from agent.anthropic_credentials import _anthropic_pool_token_from_entries, read_hermes_oauth_credentials
     from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+    from hermes_cli.auth import _nonempty_str
 
     hermes_creds = read_hermes_oauth_credentials()
     pool, entries = None, []
     try:
         pool = load_pool("anthropic")
         if pool:
+            # A profile can inherit an env reference without its secret. It has no grant to expire.
             entries = [
                 e for e in pool.entries()
                 if getattr(e, "auth_type", None) == AUTH_TYPE_OAUTH and getattr(e, "source", None) != "claude_code"
+                and (_nonempty_str(e.access_token) or _nonempty_str(e.refresh_token))
             ]
     except Exception as exc:
         logger.debug("Failed to read Anthropic pool entries", exc_info=True)

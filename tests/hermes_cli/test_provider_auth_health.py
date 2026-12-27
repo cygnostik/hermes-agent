@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -205,6 +206,40 @@ def test_codex_manual_refresh_uses_real_signature_and_classifies_outcomes(
     with patch("hermes_cli.auth.get_provider_auth_state", return_value=None), \
          patch("hermes_cli.auth.read_credential_pool", return_value=[]):
         assert verify_and_restore_provider_auth("openai-codex").status is AuthHealthStatus.ABSENT
+
+
+def test_anthropic_env_reference_without_scoped_tokens_is_absent(tmp_path, monkeypatch):
+    """A named profile can inherit the root pool's env reference without its secret (#175871)."""
+    from agent.credential_pool import load_pool
+    from agent.runtime_scope import bind_profile_scope
+
+    root = tmp_path / "root"
+    profile = root / "profiles" / "work"
+    profile.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (root / "config.yaml").write_text("auth:\n  adopt_external_logins: false\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-" + "oat01-test")
+    assert evaluate_provider_auth_health("anthropic").status is AuthHealthStatus.HEALTHY
+
+    with bind_profile_scope(profile):
+        [row] = load_pool("anthropic").entries()
+        assert row.source == "env:CLAUDE_CODE_OAUTH_TOKEN"
+        assert not row.access_token and not row.refresh_token
+        assert evaluate_provider_auth_health("anthropic").status is AuthHealthStatus.ABSENT
+        assert verify_and_restore_provider_auth("anthropic").status is AuthHealthStatus.ABSENT
+
+
+def test_anthropic_refresh_only_login_can_still_renew(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    row = {"id": "work", "auth_type": "oauth", "source": "manual:hermes_pkce", "refresh_token": "old"}
+    store = {"version": 1, "credential_pool": {"anthropic": [row]}}
+    (tmp_path / "auth.json").write_text(json.dumps(store), encoding="utf-8")
+    rotated = {"access_token": "access", "refresh_token": "new", "expires_at_ms": int((time.time() + 3600) * 1000)}
+    with patch("agent.anthropic_credentials.refresh_anthropic_oauth_pure", return_value=rotated) as refresh:
+        assert evaluate_provider_auth_health("anthropic").status is AuthHealthStatus.HEALTHY
+        assert evaluate_provider_auth_health("anthropic").status is AuthHealthStatus.HEALTHY
+    refresh.assert_called_once_with("old", use_json=True)
 
 
 def test_anthropic_spec_dead_row_transient_none_and_post_commit_rotation(tmp_path):
