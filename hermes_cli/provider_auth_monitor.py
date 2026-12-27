@@ -75,7 +75,8 @@ def _register_watched_home(home: Optional[Path] = None) -> tuple[str, Optional[s
     return key, prof
 
 
-def _store_files_signature(home: Path) -> tuple[object, object]:
+def _store_files_signature(home: Path) -> tuple[object, ...]:
+    from hermes_constants import get_default_hermes_root
     from utils.files import file_signature
 
     def _sig(p: Path) -> object:
@@ -84,7 +85,9 @@ def _store_files_signature(home: Path) -> tuple[object, object]:
         except OSError:
             return None
 
-    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json")
+    root = get_default_hermes_root(home=home)
+    shared = _sig(root / "auth.json") if root != home else None
+    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json"), shared
 
 
 def register_health_listener(listener: HealthListener) -> Callable[[], None]:
@@ -310,6 +313,8 @@ def _read_json_dict(path: Path) -> dict[str, object]:
 
 
 def _all_provider_fingerprints(home: Path) -> dict[str, str]:
+    from hermes_constants import get_default_hermes_root
+
     auth_raw = _read_json_dict(home / "auth.json")
     raw_p, raw_pools = auth_raw.get("providers"), auth_raw.get("credential_pool")
     providers_map: dict[str, object] = raw_p if isinstance(raw_p, dict) else {}
@@ -326,18 +331,33 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
         return d
 
     out: dict[str, str] = {}
+    root = get_default_hermes_root(home=home)
     for p in WATCHED_OAUTH_PROVIDERS:
+        state = providers_map.get(p)
         rows = pools_map.get(p)
+        if p == "openai-codex" and root != home:
+            from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+            from hermes_cli.auth_codex import _pool_entries
+
+            # A root login can change the credential of a running profile without
+            # touching its files. A private login's live 401 must survive that change.
+            shared = _read_json_dict(root / "auth.json")
+            if not isinstance(state, dict):
+                state = _provider_state_in(shared, p)
+            tokens = state.get("tokens") if isinstance(state, dict) else None
+            has_login = all(_nonempty_str(t) for t in _credential_token_pair(tokens))
+            if not has_login and not (isinstance(rows, list) and rows):
+                rows = _pool_entries(shared, p)
         base = _sha256_json({
-            "provider": _mat(providers_map.get(p)),
+            "provider": _mat(state),
             "pool": [{k: r.get(k) for k in _MATERIAL_KEYS if k in r} for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)],
-        }) if auth_raw else ""
+        }) if auth_raw or state or rows else ""
         out[p] = f"{base}|{ant_fp}" if p == "anthropic" else base
     return out
 
 
 def _monitor_loop(stop_event: threading.Event) -> None:
-    last_sigs: dict[str, tuple[object, object]] = {}
+    last_sigs: dict[str, tuple[object, ...]] = {}
     last_fps: dict[tuple[str, str], str] = {}
     last_proactive: dict[str, float] = {}
     while not stop_event.is_set():

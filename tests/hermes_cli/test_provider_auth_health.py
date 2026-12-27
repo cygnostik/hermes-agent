@@ -229,6 +229,52 @@ def test_codex_health_checks_independent_login_after_singleton_quarantine(
     assert (root_file.read_bytes(), profile_file.read_bytes()) == before
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["sign-in", "auth-add"])
+def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, pooled):
+    """One root sign-in should recover a running borrower on the next file poll (#175640)."""
+    from agent.runtime_scope import bind_profile_scope
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    borrower, private = (root / "profiles" / name for name in ("work", "private"))
+    for home in (borrower, private):
+        home.mkdir(parents=True)
+    provider = "openai-codex"
+    rejected = {"tokens": {}, "last_auth_error": {"relogin_required": True, "message": "old rejection"}}
+    root_file = root / "auth.json"
+    root_file.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
+    owned = {"tokens": {"access_token": "private-at", "refresh_token": "private-rt"}}
+    (private / "auth.json").write_text(json.dumps({"providers": {provider: owned}}), encoding="utf-8")
+
+    def codex_health(home):
+        with bind_profile_scope(home):
+            return next(h for h in snapshot_provider_auth_health() if h.provider == provider)
+
+    assert codex_health(borrower).reason is StaleReason.REFRESH_REJECTED
+    with bind_profile_scope(private):
+        report_provider_auth_failure(provider, "HTTP 401")
+
+    tokens = {"access_token": "new-at", "refresh_token": "new-rt"}
+    login = {"providers": {provider: {"tokens": tokens}}}
+    if pooled:
+        row = {"id": "new", "auth_type": "oauth", "source": "manual:device_code", **tokens}
+        login = {"providers": {provider: rejected}, "credential_pool": {provider: [row]}}
+
+    def polls():
+        root_file.write_text(json.dumps(login), encoding="utf-8")
+        yield False
+        yield True
+
+    stop = threading.Event()
+    with patch.object(stop, "wait", side_effect=polls()):
+        mon._monitor_loop(stop)
+    assert codex_health(borrower).status is AuthHealthStatus.HEALTHY
+    assert codex_health(private).reason is StaleReason.API_REJECTED_401
+
+
 @pytest.mark.parametrize(
     ("probe_result", "resolve_error", "expected_status", "expected_reason"),
     [
