@@ -14,7 +14,6 @@ import json
 import logging
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -106,34 +105,6 @@ def test_anthropic_transient_refresh_failure_stays_exhausted(monkeypatch, caplog
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
-def _codex_refresh_error(status: int, body):
-    """The real Codex refresh error for a token-endpoint reply (``body=None``: a non-JSON page)."""
-    from hermes_cli.auth_codex import _codex_refresh_failure_error
-
-    def _json():
-        if body is None:
-            raise ValueError("not JSON")
-        return body
-
-    return _codex_refresh_failure_error(SimpleNamespace(status_code=status, json=_json))
-
-
-def test_surviving_manual_entry_is_marked_dead_after_terminal_refresh(monkeypatch):
-    """An independent ``manual:device_code`` login survives the singleton quarantine; it must leave
-    rotation as DEAD rather than sit unmarked and re-fire the WARNING on the next refresh."""
-    pool = _pool("openai-codex")
-    entry = _entry("openai-codex", source="manual:device_code")
-    pool._entries = [entry]
-    monkeypatch.setattr(pool, "_sync_entry_from_auth_store", lambda e: e)
-    monkeypatch.setattr(pool, "_clear_terminal_tokens_state", lambda e, exc: None)
-    monkeypatch.setattr(pool, "_persist", lambda *a, **k: None)
-
-    assert pool._recover_failed_refresh(entry, _codex_refresh_error(400, {"error": "invalid_grant"})) is None
-
-    assert [e.id for e in pool._entries] == ["e1"]  # manual rows are never dropped by the quarantine
-    assert pool._entries[0].last_status == STATUS_DEAD
-
-
 def _codex_jwt(account: str, subject: str, expires_at: float) -> str:
     def segment(payload: dict) -> str:
         return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
@@ -166,24 +137,15 @@ def test_terminal_manual_codex_refresh_preserves_independent_access_only_singlet
     assert next(entry for entry in pool.entries() if entry.id == "manual").last_status == STATUS_DEAD
 
 
-def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_path, monkeypatch):
-    home = tmp_path / "hermes"
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    access_token = _codex_jwt("account-A", "user-A", time.time() + 3600)
-    shared_tokens = {"access_token": access_token, "refresh_token": "rt-shared"}
-    _write_codex_store(home, shared_tokens, shared_tokens)
-    pool = load_pool("openai-codex")
-    manual = next(entry for entry in pool.entries() if entry.id == "manual")
-    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
+def _codex_refresh_error(status: int, body):
+    """Pass the token-endpoint response through the real Codex error decoder."""
+    import httpx
 
-    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
+    from hermes_cli.auth_codex import _codex_refresh_failure_error
 
-    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
-    assert state["tokens"] == {}
-    assert state["last_auth_error"]["relogin_required"] is True
-    assert [entry.id for entry in pool.entries()] == ["manual"]
-    assert pool.entries()[0].last_status == STATUS_DEAD
-    assert pool.select() is None
+    response = httpx.Response(status, text="<html>Forbidden</html>") if body is None else httpx.Response(status, json=body)
+    return _codex_refresh_failure_error(response)
+
 
 @pytest.mark.parametrize(
     ("status", "body", "dead"),
@@ -193,6 +155,9 @@ def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_
         (401, {"error": {"code": "invalid_refresh_token", "message": "Invalid refresh token."}}, True),
         (401, {"error": {"type": "invalid_request_error", "message": "Unauthorized."}}, True),
         (400, {"code": "refresh_token_expired"}, True),
+        (400, {"error": "invalid_grant"}, True),
+        (403, {"error": "invalid_grant"}, True),
+        (403, {"error": {"code": "unsupported_country_region_territory"}}, False),
         (403, {"error": {"type": "invalid_request_error", "message": "Forbidden."}}, False),
         (403, None, False),  # an HTML challenge page from the edge, not a verdict on the token
         (500, {"error": {"code": "server_error", "message": "Try again later."}}, False),
@@ -215,7 +180,7 @@ def test_codex_refresh_rejection_is_terminal_exactly_when_the_login_is_dead(monk
         assert pool._recover_failed_refresh(entry, exc) is None
 
     assert exc.relogin_required is dead
-    assert pool._entries[0].last_status == (STATUS_DEAD if dead else cp.STATUS_EXHAUSTED)
+    assert [row.last_status for row in pool.entries()] == [STATUS_DEAD if dead else cp.STATUS_EXHAUSTED]
     warned = [r for r in caplog.records if r.levelno == logging.WARNING and "hermes auth add openai-codex" in r.getMessage()]
     assert bool(warned) is dead
 
@@ -253,6 +218,25 @@ def test_expired_codex_login_is_cleared_from_auth_json_with_its_reason(tmp_path,
     assert "refresh_token_expired" in state["last_auth_error"]["message"]
     assert all(e.id != "seeded" or e.last_status == STATUS_DEAD for e in load_pool("openai-codex").entries())
 
+
+def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    access_token = _codex_jwt("account-A", "user-A", time.time() + 3600)
+    shared_tokens = {"access_token": access_token, "refresh_token": "rt-shared"}
+    _write_codex_store(home, shared_tokens, shared_tokens)
+    pool = load_pool("openai-codex")
+    manual = next(entry for entry in pool.entries() if entry.id == "manual")
+    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
+
+    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
+
+    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
+    assert state["tokens"] == {}
+    assert state["last_auth_error"]["relogin_required"] is True
+    assert [entry.id for entry in pool.entries()] == ["manual"]
+    assert pool.entries()[0].last_status == STATUS_DEAD
+    assert pool.select() is None
 
 def _expired_invoke_jwt() -> str:
     def _part(payload: dict) -> str:
