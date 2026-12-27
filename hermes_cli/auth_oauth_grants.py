@@ -627,6 +627,22 @@ def _pool_rows(store: dict[str, Any], provider_id: str) -> tuple[Any, list[Any]]
     return pool, rows if isinstance(rows, list) else []
 
 
+def store_owns_pool_provider(store: dict[str, Any], provider_id: str) -> bool:
+    """A private Codex login owns its first seed, before any local pool row exists.
+
+    Borrowing a root device_code row here would seed private tokens onto its id
+    and write them back to root. An empty login still borrows the root pool.
+    """
+    if _pool_rows(store, provider_id)[1]:
+        return True
+    if provider_id != "openai-codex":
+        return False
+    from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+
+    state = _provider_state_in(store, provider_id)
+    return bool(state and all(map(_nonempty_str, _credential_token_pair(state.get("tokens")))))
+
+
 def owned_profile_reads_root_state(
         auth_store: dict[str, Any], provider_id: str, source_path: Optional[Path]) -> bool:
     """True when a profile that owns its own pool rows would seed ``providers.<id>`` from ROOT.

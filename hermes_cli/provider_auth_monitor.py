@@ -312,21 +312,21 @@ def _read_json_dict(path: Path) -> dict[str, object]:
         return {}
 
 
-def _codex_login_material(home: Path, root: Path, state: object, rows: object) -> tuple[object, object]:
-    """Track logins available to this profile without mistaking pool seeding for sign-in."""
+def _codex_login_material(home: Path, root: Path, store: dict[str, object]) -> tuple[object, object]:
+    """Track available logins without mistaking a seeded mirror for a new sign-in."""
     from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
     from hermes_cli.auth_codex import _pool_entries
+    from hermes_cli.auth_oauth_grants import store_owns_pool_provider
 
-    pair = _credential_token_pair(state.get("tokens") if isinstance(state, dict) else None)
-    # Private rows or a complete private login shadow the shared credentials.
-    # Otherwise auth add can replace a rejected root pair in the pool alone.
-    if root != home and not (isinstance(rows, list) and rows) and not all(map(_nonempty_str, pair)):
-        shared = _read_json_dict(root / "auth.json")
-        if not isinstance(state, dict):
-            state = _provider_state_in(shared, "openai-codex")
-            pair = _credential_token_pair(state.get("tokens") if state else None)
-        rows = _pool_entries(shared, "openai-codex")
-    if isinstance(rows, list) and all(map(_nonempty_str, pair)):
+    provider = "openai-codex"
+    state = _provider_state_in(store, provider)
+    if root != home and not store_owns_pool_provider(store, provider):
+        store = _read_json_dict(root / "auth.json")
+        if state is None:
+            state = _provider_state_in(store, provider)
+    rows = _pool_entries(store, provider)
+    pair = _credential_token_pair(state.get("tokens") if state else None)
+    if rows and all(map(_nonempty_str, pair)):
         rows = [row for row in rows if _credential_token_pair(row) != pair]
     return state, rows
 
@@ -352,10 +352,10 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     root = get_default_hermes_root(home=home)
     for p in WATCHED_OAUTH_PROVIDERS:
-        state = providers_map.get(p)
-        rows = pools_map.get(p)
         if p == "openai-codex":
-            state, rows = _codex_login_material(home, root, state, rows)
+            state, rows = _codex_login_material(home, root, auth_raw)
+        else:
+            state, rows = providers_map.get(p), pools_map.get(p)
         base = _sha256_json({
             "provider": _mat(state),
             "pool": [{k: r.get(k) for k in _MATERIAL_KEYS if k in r} for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)],

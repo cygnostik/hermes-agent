@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import hermes_cli.auth as auth_mod
+from hermes_cli.auth_oauth_grants import store_owns_pool_provider
 from agent.credential_persistence import is_borrowed_credential_source
 from agent.credential_pool.entries import (
     _CLEAR_STATUS,
@@ -157,19 +158,8 @@ def _singleton_target_for_entry(pool: CredentialPool, entry: PooledCredential) -
         return None
 
 
-def _store_owns_pool_provider(auth_store: dict[str, Any], provider: str) -> bool:
-    """True when an already-loaded *auth_store* has its own rows for *provider*."""
-    pool = auth_store.get("credential_pool")
-    entries = pool.get(provider) if isinstance(pool, dict) else None
-    return isinstance(entries, list) and bool(entries)
-
-
 def _profile_owns_pool_provider(provider: str) -> bool:
-    """True when the ACTIVE auth.json has its own rows for *provider*.
-
-    Named profiles with no local rows read the provider through the
-    ``read_credential_pool`` global-root fallback ("borrowing").
-    """
+    """Use the same owner for pool writes as read_credential_pool uses for reads."""
     # Classic mode (profile == root) has no root fallback, so the answer is always "owns";
     # skip the per-call auth.json re-read on this hot load_pool path.
     if auth_mod._global_auth_file_path() is None:
@@ -178,7 +168,21 @@ def _profile_owns_pool_provider(provider: str) -> bool:
         auth_store = _load_auth_store()
     except Exception:
         return True  # unreadable store: assume ownership, keep legacy path
-    return _store_owns_pool_provider(auth_store, provider)
+    return store_owns_pool_provider(auth_store, provider)
+
+
+def _pool_provider_state(
+    store: dict[str, Any], provider: str, has_rows: bool,
+) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
+    """Keep both halves of a borrowed Codex grant in its owning store.
+
+    An incomplete local login falls through to the root pool. Overlaying it on
+    a borrowed row would mix two accounts' tokens during seeding or refresh.
+    """
+    if (provider == "openai-codex" and has_rows and not store_owns_pool_provider(store, provider)
+            and _global_auth_file_path() is not None):
+        store = {}  # resolve from the global fallback
+    return _load_provider_state_with_source(store, provider)
 
 
 def _borrowed_single_use_pool_root() -> Optional[Path]:
@@ -254,6 +258,7 @@ def persist_pool_entries(
     removed_ids: Optional[Iterable[str]] = None,
     status_cleared_ids: Optional[Iterable[str]] = None,
     token_bases: Optional[dict[str, tuple[Any, Any]]] = None, preserve_disk_order: bool = False,
+    borrowed: bool = False,
 ) -> Optional[list[dict[str, Any]]]:
     """Persist a provider's pool rows to the store that OWNS them.
 
@@ -279,6 +284,10 @@ def persist_pool_entries(
                 "not materializing a profile-local copy",
                 provider, exc,
             )
+        return None
+    if borrowed and provider == "openai-codex":
+        # A late response belongs to a pool loaded before private sign-in. Copying
+        # its root row id here makes fork healing merge the two independent logins.
         return None
     return write_credential_pool(  # owned rows: the caller takes the store's order under its lock before writing
         provider, payloads, removed_ids=removed_ids, status_cleared_ids=status_cleared_ids, token_bases=token_bases)
@@ -484,7 +493,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             written = persist_pool_entries(
                 self.provider, [entry.to_dict() for entry in self._entries], removed_ids=removed_ids,
                 status_cleared_ids=status_cleared_ids, token_bases=self._persisted_token_pairs,
-                preserve_disk_order=preserve_disk_order)
+                preserve_disk_order=preserve_disk_order, borrowed=bool(getattr(self, "_borrowed_root_ids", None)))
             if written is not None:
                 self._adopt_written_rows(written)
 
@@ -707,7 +716,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             return entry
         try:
             with _auth_store_lock():
-                state = _load_provider_state(_load_auth_store(), self.provider)
+                state, _ = _pool_provider_state(_load_auth_store(), self.provider, self._borrowed_codex_row(entry))
                 persisted = persisted_row(read_credential_pool(self.provider), entry.id)
             if not isinstance(state, dict):
                 return entry
@@ -831,7 +840,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         try:
             with _auth_store_lock():
                 auth_store = _load_auth_store()
-                state, source_path = _load_provider_state_with_source(auth_store, self.provider)
+                state, source_path = _pool_provider_state(auth_store, self.provider, self._borrowed_codex_row(entry))
                 if not isinstance(state, dict):
                     return True
                 stored = str(((state.get("tokens") or {}).get("refresh_token")) or "")
@@ -1300,7 +1309,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         """Clear a proven-dead Codex/xAI singleton and report whether it matched the failed grant."""
         display = _TOKENS_SINGLETON_PROVIDERS[self.provider][1]
         try:
-            with auth_mod._provider_state_transaction(self.provider) as (auth_store, state, source):
+            with auth_mod._provider_state_transaction(
+                self.provider, borrowed=self._borrowed_codex_row(entry),
+            ) as (auth_store, state, source):
                 tokens = (state.get("tokens") or {}) if isinstance(state, dict) else None
                 if isinstance(tokens, dict):
                     store_refresh = str(tokens.get("refresh_token") or "").strip()
