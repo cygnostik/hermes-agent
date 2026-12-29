@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from hermes_cli.auth_constants import _decode_jwt_claims
 from utils import file_signature
 
@@ -627,20 +627,50 @@ def _pool_rows(store: dict[str, Any], provider_id: str) -> tuple[Any, list[Any]]
     return pool, rows if isinstance(rows, list) else []
 
 
+def _codex_token_pair_present(state: Optional[dict[str, Any]]) -> bool:
+    from hermes_cli.auth import _credential_token_pair, _nonempty_str
+
+    return bool(state and all(map(_nonempty_str, _credential_token_pair(state.get("tokens")))))
+
+
+def profile_provider_state(
+    store: dict[str, Any], provider_id: str, read_root: Callable[[], dict[str, Any]],
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """Return the effective state and whether it came from root, including for file watches."""
+    from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+
+    local = _provider_state_in(store, provider_id)
+    if provider_id == "openai-codex" and store_owns_pool_provider(store, provider_id):
+        # A private pool owns its login, even without a providers block.
+        return local, False
+    if local is not None:
+        # Older versions left a rejection in the borrowing profile. Keep it
+        # until root signs in again. Even a partial local login stays local.
+        if (provider_id != "openai-codex" or not isinstance(local.get("last_auth_error"), dict)
+                or any(map(_nonempty_str, _credential_token_pair(local.get("tokens"))))):
+            return local, False
+    root = _provider_state_in(read_root(), provider_id)
+    if local is not None and not _codex_token_pair_present(root):
+        return local, False
+    return root, root is not None
+
+
 def store_owns_pool_provider(store: dict[str, Any], provider_id: str) -> bool:
     """A private Codex login owns its first seed, before any local pool row exists.
 
     Borrowing a root device_code row here would seed private tokens onto its id
-    and write them back to root. An empty login still borrows the root pool.
+    and write them back to root. Keep ownership after a private rejection too,
+    until the profile signs in again or removes the login.
     """
     if _pool_rows(store, provider_id)[1]:
         return True
     if provider_id != "openai-codex":
         return False
-    from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+    from hermes_cli.auth import _provider_state_in
 
     state = _provider_state_in(store, provider_id)
-    return bool(state and all(map(_nonempty_str, _credential_token_pair(state.get("tokens")))))
+    error = state.get("last_auth_error") if state else None
+    return _codex_token_pair_present(state) or (isinstance(error, dict) and error.get("profile_owned") is True)
 
 
 def owned_profile_reads_root_state(

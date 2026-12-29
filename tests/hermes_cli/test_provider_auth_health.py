@@ -230,7 +230,7 @@ def test_codex_health_checks_independent_login_after_singleton_quarantine(
 
 
 @pytest.mark.parametrize("private_pool", [False, True], ids=["private-singleton", "private-pool"])
-@pytest.mark.parametrize("login_path", ["sign-in", "auth-add", "auth-add-after-401"])
+@pytest.mark.parametrize("login_path", ["sign-in", "sign-in-after-rejection", "auth-add", "auth-add-after-401"])
 def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, login_path, private_pool):
     """One root sign-in should recover a running borrower on the next file poll (#175640)."""
     from agent.runtime_scope import bind_profile_scope
@@ -249,6 +249,8 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
         rejected = {"tokens": {"access_token": "old-at", "refresh_token": "old-rt"}}
     root_file = root / "auth.json"
     root_file.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
+    if login_path == "sign-in-after-rejection":
+        (borrower / "auth.json").write_bytes(root_file.read_bytes())
     owned = {"access_token": "private-at", "refresh_token": "private-rt"}
     store = {"providers": {provider: {"tokens": owned}}}
     if private_pool:
@@ -271,7 +273,7 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
 
     tokens = {"access_token": "new-at", "refresh_token": "new-rt"}
     login = {"providers": {provider: {"tokens": tokens}}}
-    if login_path != "sign-in":
+    if login_path in ("auth-add", "auth-add-after-401"):
         row = {"id": "new", "auth_type": "oauth", "source": "manual:device_code", **tokens}
         login = {"providers": {provider: rejected}, "credential_pool": {provider: [row]}}
 

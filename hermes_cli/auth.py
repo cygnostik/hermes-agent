@@ -52,7 +52,7 @@ from hermes_cli.auth_device_flow import (
 default_httpx_verify = _default_verify
 from hermes_cli.auth_oauth_grants import (
     SINGLE_USE_REFRESH_POOL_PROVIDERS, _oauth_heal_clean_marks, _oauth_heal_notices,
-    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants,
+    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants, profile_provider_state,
     store_owns_pool_provider, strip_cloned_single_use_oauth_grants, uses_single_use_refresh_grants)
 from hermes_cli.auth_nous import (
     NOUS_SESSION_TERMINAL, NOUS_SESSION_UNKNOWN, NOUS_SESSION_VALID, _ALLOWED_NOUS_INFERENCE_HOSTS,
@@ -807,11 +807,10 @@ def _load_provider_state_with_source(
 
     Refresh paths that rotate single-use OAuth refresh tokens must write the updated chain back to
     the same store they read."""
-    state = _provider_state_in(auth_store, provider_id)
-    if state is not None:
-        return state, _auth_file_path()
-    global_state = _provider_state_in(_load_global_auth_store(), provider_id)
-    return (global_state, _global_auth_file_path()) if global_state is not None else (None, None)
+    state, inherited = profile_provider_state(auth_store, provider_id, _load_global_auth_store)
+    if state is None:
+        return None, None
+    return state, _global_auth_file_path() if inherited else _auth_file_path()
 
 
 def _load_provider_state(auth_store: dict[str, Any], provider_id: str) -> Optional[dict[str, Any]]:

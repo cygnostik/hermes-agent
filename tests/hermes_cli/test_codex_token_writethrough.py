@@ -217,6 +217,26 @@ class _RotatingEndpoint:
         return httpx.Response(200, json={"access_token": "new-at", "refresh_token": "new-rt"})
 
 
+def test_profile_rejection_follows_new_root_sign_in_before_pool_seeding(profile_env, monkeypatch):
+    """Older Hermes wrote a failed borrowed login back to the profile (#175640)."""
+    profile, root = profile_env
+    provider = "openai-codex"
+    rejected = {"tokens": {}, "last_auth_error": {"code": "refresh_token_reused", "relogin_required": True}}
+    _write(profile, {"providers": {provider: rejected}})
+    before = profile.read_bytes()
+    _write(root, {"providers": {provider: {"tokens": {"access_token": "partial"}}}})
+    assert auth.get_provider_auth_state(provider) == rejected
+    _write(root, {"providers": {provider: {"tokens": _pair("old")}}})
+    monkeypatch.setenv("CODEX_HOME", str(profile.parent / "no-cli"))
+    endpoint = _RotatingEndpoint(hold_seconds=0)
+    monkeypatch.setattr(auth_codex, "_codex_http_client", lambda **kw: endpoint)
+
+    assert auth.resolve_codex_runtime_credentials(force_refresh=True)["api_key"] == "new-at"
+    assert endpoint.seen == ["old-rt"]
+    assert _read(root)["providers"][provider]["tokens"] == _pair("new")
+    assert profile.read_bytes() == before
+
+
 def test_concurrent_refreshes_of_shared_root_grant_submit_old_token_once(profile_env, monkeypatch):
     """Two refreshers holding the same stale pre-read pair: the second re-reads ROOT under its lock,
     sees the peer's rotated pair and adopts it instead of replaying the single-use token."""

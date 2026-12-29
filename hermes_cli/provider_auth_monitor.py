@@ -316,14 +316,15 @@ def _codex_login_material(home: Path, root: Path, store: dict[str, object]) -> t
     """Track available logins without mistaking a seeded mirror for a new sign-in."""
     from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
     from hermes_cli.auth_codex import _pool_entries
-    from hermes_cli.auth_oauth_grants import store_owns_pool_provider
+    from hermes_cli.auth_oauth_grants import profile_provider_state, store_owns_pool_provider
 
     provider = "openai-codex"
-    state = _provider_state_in(store, provider)
     if root != home and not store_owns_pool_provider(store, provider):
-        store = _read_json_dict(root / "auth.json")
-        if state is None:
-            state = _provider_state_in(store, provider)
+        root_store = _read_json_dict(root / "auth.json")
+        state, _ = profile_provider_state(store, provider, lambda: root_store)
+        store = root_store
+    else:
+        state = _provider_state_in(store, provider)
     rows = _pool_entries(store, provider)
     pair = _credential_token_pair(state.get("tokens") if state else None)
     if rows and all(map(_nonempty_str, pair)):

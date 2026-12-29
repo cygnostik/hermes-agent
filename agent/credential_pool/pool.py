@@ -1330,7 +1330,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                             "relogin_required": True,
                             "at": datetime.now(UTC).isoformat(),
                         }
-                        auth_mod._save_provider_state_to_source(auth_store, self.provider, state, source)
+                        # xAI uses the marker's location for its next interactive sign-in.
+                        target = source if self.provider == "openai-codex" else None
+                        if (target is not None and _global_auth_file_path() is not None
+                                and _same_path(target, auth_mod._auth_file_path())):
+                            # Removing the failed device row must not switch accounts.
+                            state["last_auth_error"]["profile_owned"] = True
+                        auth_mod._save_provider_state_to_source(auth_store, self.provider, state, target)
                         return True
         except Exception as clear_exc:
             logger.debug("Failed to clear terminal %s OAuth state: %s", display, clear_exc)
