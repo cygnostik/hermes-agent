@@ -524,8 +524,8 @@ def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
             message = f"{message} ({code})"
         code = "codex_refresh_failed"
     error = _codex_err(message, code, relogin=relogin_required)
-    # A 5xx is the token endpoint failing, not a verdict on the grant: a later refresh can succeed.
-    error.retryable = response.status_code >= 500 and not relogin_required
+    # An edge challenge (403) or endpoint outage (5xx) can clear on a later refresh.
+    error.retryable = (response.status_code == 403 or response.status_code >= 500) and not relogin_required
     return error
 
 

@@ -26,6 +26,7 @@ def token_endpoint(monkeypatch):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))  # Drain the POST before closing the socket.
             state["hits"] += 1
             if state["ok"]:
                 body = json.dumps({"access_token": "sk-ant-oat01-fresh", "refresh_token": "rt-2",
@@ -107,10 +108,17 @@ def _expired_jwt() -> str:
     return f"{part({'alg': 'none'})}.{part({'exp': int(time.time()) - 60})}.sig"
 
 
-@pytest.mark.parametrize("answer", [(503, {"error": "overloaded"}), (400, {"error": "invalid_grant"})],
-                         ids=["outage", "revoked"])
+@pytest.mark.parametrize(("answer", "outage"), [
+    pytest.param((503, {"error": "overloaded"}), True, id="outage"),
+    pytest.param((403, {"error": {"type": "invalid_request_error"}}), True, id="edge-forbidden"),
+    pytest.param((403, {"code": "unsupported_country_region_territory"}), True, id="region"),
+    pytest.param((403, {"error": "invalid_grant"}), False, id="forbidden-grant"),
+    pytest.param((403, {"code": "refresh_token_invalidated"}), False, id="invalidated"),
+    pytest.param((503, {"code": "refresh_token_expired"}), False, id="expired"),
+    pytest.param((400, {"error": "invalid_grant"}), False, id="revoked"),
+])
 def test_pool_only_codex_login_separates_an_outage_from_a_revoked_grant(
-        answer, token_endpoint, expired_anthropic_login, monkeypatch):
+        answer, outage, token_endpoint, expired_anthropic_login, monkeypatch):
     """``hermes auth add openai-codex`` keeps its login in the pool alone: benched by an outage, it
     read as no login at all. A revoked grant still asks for one."""
     from agent.credential_pool import write_credential_pool
@@ -127,6 +135,5 @@ def test_pool_only_codex_login_separates_an_outage_from_a_revoked_grant(
         resolve_runtime_provider(requested="openai-codex")
 
     assert token_endpoint["hits"] == 1
-    outage = answer[0] == 503
     assert (info.value.retryable is True, info.value.relogin_required) == (outage, not outage)
     assert ("your sign-in is kept" in str(info.value)) is outage
