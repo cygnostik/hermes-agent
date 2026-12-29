@@ -14,7 +14,6 @@ import json
 import logging
 import threading
 import time
-from pathlib import Path
 
 import pytest
 
@@ -118,46 +117,6 @@ def _write_codex_store(home, singleton_tokens: dict, manual_tokens: dict) -> Non
     (home / "auth.json").write_text(json.dumps({"version": 1, "active_provider": "openai-codex", "providers": {"openai-codex": {"tokens": singleton_tokens, "auth_mode": "chatgpt"}}, "credential_pool": {"openai-codex": [{"id": "singleton", "label": "device_code", "auth_type": "oauth", "priority": 0, "source": "device_code", **singleton_tokens}, {"id": "manual", "label": "manual", "auth_type": "oauth", "priority": 1, "source": "manual:device_code", **manual_tokens}]}}), encoding="utf-8")
 
 
-def test_terminal_manual_codex_refresh_preserves_independent_access_only_singleton(tmp_path, monkeypatch):
-    home = tmp_path / "hermes"
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    now = time.time()
-    singleton_access = _codex_jwt("account-A", "user-A", now + 3600)
-    manual_access = _codex_jwt("account-B", "user-B", now + 3600)
-    _write_codex_store(home, {"access_token": singleton_access}, {"access_token": manual_access, "refresh_token": "rt-B"})
-    pool = load_pool("openai-codex")
-    manual = next(entry for entry in pool.entries() if entry.id == "manual")
-    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
-
-    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
-
-    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
-    assert state["tokens"] == {"access_token": singleton_access}
-    assert "last_auth_error" not in state
-    assert pool.select() is not None and pool.current().id == "singleton"
-    assert next(entry for entry in pool.entries() if entry.id == "manual").last_status == STATUS_DEAD
-
-
-def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_path, monkeypatch):
-    home = tmp_path / "hermes"
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    access_token = _codex_jwt("account-A", "user-A", time.time() + 3600)
-    shared_tokens = {"access_token": access_token, "refresh_token": "rt-shared"}
-    _write_codex_store(home, shared_tokens, shared_tokens)
-    pool = load_pool("openai-codex")
-    manual = next(entry for entry in pool.entries() if entry.id == "manual")
-    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
-
-    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
-
-    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
-    assert state["tokens"] == {}
-    assert state["last_auth_error"]["relogin_required"] is True
-    assert [entry.id for entry in pool.entries()] == ["manual"]
-    assert pool.entries()[0].last_status == STATUS_DEAD
-    assert pool.select() is None
-
-
 @pytest.mark.parametrize("layout", ["singleton", "with-pool-mirror", "with-manual-alias"])
 def test_borrowed_codex_rejection_and_relogin_follow_the_root(tmp_path, monkeypatch, layout):
     """A borrower must neither keep selecting the rejected grant nor shadow the next root login."""
@@ -168,7 +127,7 @@ def test_borrowed_codex_rejection_and_relogin_follow_the_root(tmp_path, monkeypa
     root = tmp_path / "root"
     borrower = root / "profiles" / "work"
     borrower.mkdir(parents=True)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
@@ -213,7 +172,7 @@ def profile_login_files(tmp_path, monkeypatch):
     root = tmp_path / "root"
     profile = root / "profiles" / "work"
     profile.mkdir(parents=True)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(profile))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-cli"))
@@ -349,6 +308,45 @@ def test_pool_skips_codex_grant_already_rejected_during_health_check(tmp_path, m
     assert load_pool("openai-codex").select().access_token == fresh["access_token"]
     assert len(attempts) == 1
 
+
+def test_terminal_manual_codex_refresh_preserves_independent_access_only_singleton(tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    now = time.time()
+    singleton_access = _codex_jwt("account-A", "user-A", now + 3600)
+    manual_access = _codex_jwt("account-B", "user-B", now + 3600)
+    _write_codex_store(home, {"access_token": singleton_access}, {"access_token": manual_access, "refresh_token": "rt-B"})
+    pool = load_pool("openai-codex")
+    manual = next(entry for entry in pool.entries() if entry.id == "manual")
+    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
+
+    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
+
+    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
+    assert state["tokens"] == {"access_token": singleton_access}
+    assert "last_auth_error" not in state
+    assert pool.select() is not None and pool.current().id == "singleton"
+    assert next(entry for entry in pool.entries() if entry.id == "manual").last_status == STATUS_DEAD
+
+
+def test_terminal_manual_codex_refresh_quarantines_same_refresh_token_alias(tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    access_token = _codex_jwt("account-A", "user-A", time.time() + 3600)
+    shared_tokens = {"access_token": access_token, "refresh_token": "rt-shared"}
+    _write_codex_store(home, shared_tokens, shared_tokens)
+    pool = load_pool("openai-codex")
+    manual = next(entry for entry in pool.entries() if entry.id == "manual")
+    monkeypatch.setattr(cp.auth_mod, "_is_terminal_codex_oauth_refresh_error", lambda exc: True)
+
+    assert pool._recover_failed_refresh(manual, RuntimeError("invalid_grant")) is None
+
+    state = json.loads((home / "auth.json").read_text(encoding="utf-8-sig"))["providers"]["openai-codex"]
+    assert state["tokens"] == {}
+    assert state["last_auth_error"]["relogin_required"] is True
+    assert [entry.id for entry in pool.entries()] == ["manual"]
+    assert pool.entries()[0].last_status == STATUS_DEAD
+    assert pool.select() is None
 
 def _expired_invoke_jwt() -> str:
     def _part(payload: dict) -> str:

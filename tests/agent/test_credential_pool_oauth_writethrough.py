@@ -16,10 +16,10 @@ real on-disk auth stores (profile + root under ``tmp_path``) rather than
 mocking the save boundary, so they exercise the actual atomic write path.
 """
 
+from dataclasses import replace
 import json
 import threading
 import time
-from dataclasses import replace
 
 import pytest
 
