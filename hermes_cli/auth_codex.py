@@ -511,17 +511,21 @@ def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
             "(e.g. Codex CLI or VS Code extension). "
             "Run `codex` in your terminal to generate fresh tokens, "
             f"then run `{_codex_relogin_command()}` to re-authenticate.")
-    # Dead login, by OpenAI's own Codex CLI rule (codex-rs login/src/auth/manager.rs): any 401, or
-    # an expired/reused/invalidated code at any status. A 403 alone is not (a Cloudflare challenge
-    # on the token endpoint answers 403), so it stays a retryable failure.
-    dead = response.status_code == 401 or code in _CODEX_DEAD_REFRESH_CODES
-    relogin_required = dead or code in {"invalid_grant", "invalid_token", "invalid_request"}
-    # The pool's terminal check reads ``code``: report a dead login as ``codex_refresh_failed``
-    # unless it already carries a grant-dead code, keeping the server's code in the message.
-    if dead and code not in _OAUTH_GRANT_DEAD_CODES:
+    # A bare 403 can come from the edge. Keep the login and let the pool retry it.
+    grant_error = code in _OAUTH_GRANT_DEAD_CODES or code in _CODEX_DEAD_REFRESH_CODES or code == "invalid_request"
+    if response.status_code == 403 and not grant_error:
+        error = _codex_err(message, code)
+        error.retryable = True
+        return error
+    # The pool recognizes a rejected grant by code. Normalize an unfamiliar 401 or
+    # an explicit Codex rejection at any status, keeping the provider's code in the message.
+    if (response.status_code == 401 or code in _CODEX_DEAD_REFRESH_CODES) and code not in _OAUTH_GRANT_DEAD_CODES:
         if code != "codex_refresh_failed" and re.fullmatch(r"[a-z0-9_]{1,64}", code):
             message = f"{message} ({code})"
         code = "codex_refresh_failed"
+    relogin_required = (
+        grant_error
+        or response.status_code in {401, 403})
     return _codex_err(message, code, relogin=relogin_required)
 
 

@@ -157,6 +157,8 @@ def _codex_refresh_error(status: int, body):
         (400, {"code": "refresh_token_expired"}, True),
         (400, {"error": "invalid_grant"}, True),
         (403, {"error": "invalid_grant"}, True),
+        (403, {"code": "refresh_token_invalidated"}, True),
+        (503, {"error": {"code": "refresh_token_expired"}}, True),
         (403, {"error": {"code": "unsupported_country_region_territory"}}, False),
         (403, {"error": {"type": "invalid_request_error", "message": "Forbidden."}}, False),
         (403, None, False),  # an HTML challenge page from the edge, not a verdict on the token
@@ -180,6 +182,10 @@ def test_codex_refresh_rejection_is_terminal_exactly_when_the_login_is_dead(monk
         assert pool._recover_failed_refresh(entry, exc) is None
 
     assert exc.relogin_required is dead
+    if dead:
+        assert not exc.retryable
+    elif status == 403:
+        assert exc.retryable is True
     assert [row.last_status for row in pool.entries()] == [STATUS_DEAD if dead else cp.STATUS_EXHAUSTED]
     warned = [r for r in caplog.records if r.levelno == logging.WARNING and "hermes auth add openai-codex" in r.getMessage()]
     assert bool(warned) is dead
