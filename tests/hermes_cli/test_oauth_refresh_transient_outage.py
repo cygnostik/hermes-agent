@@ -122,6 +122,9 @@ def test_pool_only_codex_login_separates_an_outage_from_a_revoked_grant(
     """``hermes auth add openai-codex`` keeps its login in the pool alone: benched by an outage, it
     read as no login at all. A revoked grant still asks for one."""
     from agent.credential_pool import write_credential_pool
+    from hermes_cli.provider_auth_health import (
+        AuthHealthStatus, StaleReason, evaluate_provider_auth_health, verify_and_restore_provider_auth,
+    )
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     token_endpoint["answer"] = answer
@@ -137,3 +140,12 @@ def test_pool_only_codex_login_separates_an_outage_from_a_revoked_grant(
     assert token_endpoint["hits"] == 1
     assert (info.value.retryable is True, info.value.relogin_required) == (outage, not outage)
     assert ("your sign-in is kept" in str(info.value)) is outage
+
+    # Desktop checks the same login during the cooldown, without another POST.
+    passive = evaluate_provider_auth_health("openai-codex", attempt_refresh=False)
+    active = verify_and_restore_provider_auth("openai-codex")
+    assert token_endpoint["hits"] == 1
+    assert (passive.status, active.reason) == (
+        (AuthHealthStatus.HEALTHY, StaleReason.PROBE_UNREACHABLE)
+        if outage else (AuthHealthStatus.STALE, StaleReason.REFRESH_REJECTED)
+    )

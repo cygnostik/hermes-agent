@@ -747,8 +747,12 @@ def resolve_codex_runtime_credentials(
             reset_at = pool_rate_limit.get("reset_at")
             in_future = isinstance(reset_at, (int, float)) and reset_at > time.time()
             raise _codex_quota_exhausted_error(int(reset_at - time.time()) if in_future else None)
-        if read_error is not None:
-            raise read_error
+        # Desktop calls this resolver directly while a pool-only login waits to retry.
+        from agent.credential_pool_refresh_failure import refresh_unavailable_error
+
+        error = refresh_unavailable_error("openai-codex") or read_error
+        if error is not None:
+            raise error
         raise _codex_err(_NO_CREDENTIALS_MSG.format(relogin=_codex_relogin_command()),
                          "codex_auth_missing", relogin=True)
     tokens = dict(data["tokens"])
