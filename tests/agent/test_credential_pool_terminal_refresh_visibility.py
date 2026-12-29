@@ -237,6 +237,42 @@ def test_private_codex_rejection_does_not_switch_to_shared_login(profile_login_f
     assert root_file.read_bytes() == before
 
 
+@pytest.mark.parametrize("shared", ["singleton", "pool", "both"])
+def test_pre_upgrade_private_codex_rejection_stays_local(profile_login_files, monkeypatch, shared):
+    """Older pool quarantines dropped the last device row without recording ownership."""
+    from hermes_cli import auth
+    from hermes_cli.provider_auth_health import AuthHealthStatus, evaluate_provider_auth_health
+
+    path, root_file = profile_login_files
+    provider = "openai-codex"
+    rejected = {"tokens": {}, "last_auth_error": {
+        "reason": "credential_pool_refresh_failure", "code": "invalid_grant", "relogin_required": True,
+    }}
+    path.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
+    tokens = {"access_token": "root-at", "refresh_token": "root-rt"}
+    root = {}
+    if shared != "pool":
+        root["providers"] = {provider: {"tokens": tokens}}
+    if shared != "singleton":
+        row = {"id": "root", "source": "device_code", "auth_type": "oauth", **tokens}
+        root["credential_pool"] = {provider: [row]}
+    root_file.write_text(json.dumps(root), encoding="utf-8")
+    before = root_file.read_bytes()
+    monkeypatch.setattr("agent.credential_sources.adopt_external_logins_enabled", lambda: True)
+    monkeypatch.setattr(auth, "_import_codex_cli_tokens", lambda: {"access_token": "cli-at", "refresh_token": "cli-rt"})
+
+    assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.STALE
+    assert not auth.read_credential_pool(provider)
+    assert not auth.read_credential_pool().get(provider)
+    assert load_pool(provider).select() is None
+    with pytest.raises(auth.AuthError):
+        auth.resolve_codex_runtime_credentials()
+    assert auth.get_provider_auth_state(provider) == rejected
+    auth._save_codex_tokens({"access_token": "work-at", "refresh_token": "work-rt"})
+    assert load_pool(provider).select().access_token == "work-at"
+    assert root_file.read_bytes() == before
+
+
 def test_borrowed_xai_failure_keeps_next_sign_in_local(profile_login_files):
     """xAI saves an interactive login where its previous provider state resolved."""
     from hermes_cli import auth

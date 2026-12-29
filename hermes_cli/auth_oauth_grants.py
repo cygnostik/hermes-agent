@@ -633,6 +633,18 @@ def _codex_token_pair_present(state: Optional[dict[str, Any]]) -> bool:
     return bool(state and all(map(_nonempty_str, _credential_token_pair(state.get("tokens")))))
 
 
+def codex_pool_quarantined(state: Optional[dict[str, Any]]) -> bool:
+    """Old pool failures erased the token pair for private and borrowed logins alike.
+
+    Without the original identity, only an explicit sign-in or removal can
+    safely replace a profile's quarantined login.
+    """
+    error = state.get("last_auth_error") if state else None
+    return isinstance(error, dict) and (
+        error.get("profile_owned") is True or error.get("reason") == "credential_pool_refresh_failure"
+    )
+
+
 def profile_provider_state(
     store: dict[str, Any], provider_id: str, read_root: Callable[[], dict[str, Any]],
 ) -> tuple[Optional[dict[str, Any]], bool]:
@@ -644,8 +656,8 @@ def profile_provider_state(
         # A private pool owns its login, even without a providers block.
         return local, False
     if local is not None:
-        # Older versions left a rejection in the borrowing profile. Keep it
-        # until root signs in again. Even a partial local login stays local.
+        # A leftover error without a pool quarantine may follow a complete
+        # root sign-in. Even a partial local login stays local.
         if (provider_id != "openai-codex" or not isinstance(local.get("last_auth_error"), dict)
                 or any(map(_nonempty_str, _credential_token_pair(local.get("tokens"))))):
             return local, False
@@ -669,8 +681,7 @@ def store_owns_pool_provider(store: dict[str, Any], provider_id: str) -> bool:
     from hermes_cli.auth import _provider_state_in
 
     state = _provider_state_in(store, provider_id)
-    error = state.get("last_auth_error") if state else None
-    return _codex_token_pair_present(state) or (isinstance(error, dict) and error.get("profile_owned") is True)
+    return _codex_token_pair_present(state) or codex_pool_quarantined(state)
 
 
 def owned_profile_reads_root_state(
