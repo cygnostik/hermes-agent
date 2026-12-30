@@ -493,6 +493,37 @@ def test_auth_cli_says_when_the_login_is_the_default_profiles(profile_env, capsy
         assert "`hermes -p coder auth add openai-codex`" in text
 
 
+def test_root_sign_in_after_a_profile_error_keeps_its_inherited_label(profile_env):
+    from hermes_cli.auth import resolve_codex_runtime_credentials
+    from hermes_cli.login_inheritance import login_inherited_from_root
+
+    provider = "openai-codex"
+    _write(profile_env["global"] / "auth.json", _make_auth_store(providers={
+        provider: {"tokens": {"access_token": "root-at", "refresh_token": "root-rt"}},
+    }))
+    _write(profile_env["profile"] / "auth.json", _make_auth_store(providers={
+        provider: {"tokens": {}, "last_auth_error": {"relogin_required": True}},
+    }))
+    assert resolve_codex_runtime_credentials(read_only=True)["api_key"] == "root-at"
+    assert login_inherited_from_root(provider)
+
+
+def test_rejected_codex_marker_does_not_hide_a_borrowed_pool(profile_env, capsys):
+    provider = "openai-codex"
+    default = profile_env["global"] / "auth.json"
+    local = profile_env["profile"] / "auth.json"
+    _write(default, _make_auth_store(pool={provider: [_pool_row()]}))
+    _write(local, _make_auth_store(providers={
+        provider: {"tokens": {}, "last_auth_error": {"relogin_required": True}},
+    }))
+    before = default.read_bytes(), local.read_bytes()
+
+    output = _auth_output(capsys, provider)
+
+    assert all("inherited from the default profile" in text for text in output.values())
+    assert (default.read_bytes(), local.read_bytes()) == before
+
+
 def test_auth_cli_does_not_mark_a_profiles_own_login(profile_env, capsys):
     _write(profile_env["global"] / "auth.json", _make_auth_store(pool={"openai-codex": [_pool_row()]}))
     _write(profile_env["profile"] / "auth.json", _make_auth_store(

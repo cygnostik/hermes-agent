@@ -271,6 +271,32 @@ def test_profile_disconnect_never_rewrites_the_default_profiles_login(tmp_path, 
     assert root_pool("anthropic") == ["o1", "k1"]
 
 
+@pytest.mark.parametrize("marker", [
+    {"tokens": {"account_id": "old"}, "last_auth_error": {"relogin_required": True}},
+    {"tokens": {"access_token": "", "refresh_token": ""}},
+    {},
+    {"tokens": {"access_token": "  ", "refresh_token": "  "}},
+], ids=["old-error", "empty-tokens", "empty-entry", "blank-tokens"])
+def test_profile_reports_inherited_codex_pool_without_local_tokens(tmp_path, monkeypatch, marker):
+    profile = _make_profile_home(tmp_path, monkeypatch)
+    provider = "openai-codex"
+    row = {"id": "shared", "label": "shared", "auth_type": "oauth", "source": "manual:device_code",
+           "access_token": "test-root", "refresh_token": "test-refresh"}
+    root, local = tmp_path / "auth.json", profile / "auth.json"
+    root.write_text(json.dumps({"version": 1, "credential_pool": {provider: [row]}}), encoding="utf-8")
+    local.write_text(json.dumps({"version": 1, "providers": {provider: marker}}), encoding="utf-8")
+    before = root.read_bytes(), local.read_bytes()
+
+    cards = client.get("/api/providers/oauth?profile=coder", headers=HEADERS).json()["providers"]
+    card = next(entry for entry in cards if entry["id"] == provider)
+    assert card["status"]["logged_in"] and card["status"]["inherited"]
+    assert card["disconnectable"] is False and "default profile" in card["disconnect_hint"]
+    assert card["cli_command"] == "hermes auth add openai-codex"
+    response = client.delete("/api/providers/oauth/openai-codex?profile=coder", headers=HEADERS)
+    assert response.status_code == 400 and "default profile" in response.text
+    assert (root.read_bytes(), local.read_bytes()) == before
+
+
 def test_oauth_provider_status_uses_profile_query(tmp_path, monkeypatch):
     from hermes_constants import get_hermes_home
 

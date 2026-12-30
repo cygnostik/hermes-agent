@@ -168,18 +168,35 @@ def store_holds_login(store: dict[str, Any], provider_id: str, *, pool: bool = T
     return isinstance(rows, list) and bool(rows)
 
 
+def profile_holds_login(provider_id: str) -> bool:
+    """A Codex profile with empty tokens may be using a pool borrowed from the default profile."""
+    from hermes_cli.auth import (
+        _credential_token_pair, _load_auth_store, _load_global_auth_store, _nonempty_str, _provider_state_in,
+        read_credential_pool)
+    from hermes_cli.auth_oauth_grants import profile_provider_state
+    from hermes_cli.auth_codex import _pool_entries
+
+    store = _load_auth_store()
+    if provider_id == "openai-codex" and not _pool_entries(store, provider_id):
+        state = _provider_state_in(store, provider_id)
+        if state is not None and not any(map(_nonempty_str, _credential_token_pair(state.get("tokens")))):
+            _, inherited = profile_provider_state(store, provider_id, _load_global_auth_store)
+            return not (inherited or read_credential_pool(provider_id))
+    return store_holds_login(store, provider_id)
+
+
 def login_inherited_from_root(provider_id: str) -> bool:
-    """True in a named profile whose ``auth.json`` holds nothing for *provider_id* while the default
+    """True in a named profile without a login for *provider_id* while the default
     profile's does: the login it shows is root's, read through the root fallback
     (``read_credential_pool`` / ``_load_provider_state``). Root owns that login's lifecycle, so a
     disconnect here must neither delete it nor write a profile copy of root's rows (a copy shadows
     every later root change)."""
-    from hermes_cli.auth import _global_auth_file_path, _load_auth_store, _load_global_auth_store, pool_is_per_profile
+    from hermes_cli.auth import _global_auth_file_path, _load_global_auth_store, pool_is_per_profile
 
     if _global_auth_file_path() is None:
         return False
 
-    return not store_holds_login(_load_auth_store(), provider_id) and store_holds_login(
+    return not profile_holds_login(provider_id) and store_holds_login(
         _load_global_auth_store(), provider_id, pool=not pool_is_per_profile(provider_id))
 
 

@@ -96,6 +96,22 @@ def test_an_opted_out_profile_uses_its_own_login_and_never_touches_the_default_p
     assert (root / "auth.json").read_bytes() == before
 
 
+def test_opted_out_profile_keeps_a_quarantined_login_when_the_cli_is_signed_in(root, work, monkeypatch):
+    (work / "config.yaml").write_text(OPT_OUT, encoding="utf-8")
+    provider = "openai-codex"
+    error = {"reason": "credential_pool_refresh_failure", "relogin_required": True}
+    rejected = {"tokens": {}, "last_auth_error": error}
+    _write_store(work, providers={provider: rejected})
+    before = (root / "auth.json").read_bytes()
+    monkeypatch.setattr(auth_mod, "_import_codex_cli_tokens", lambda: _codex_row("other"))
+
+    with pytest.raises(auth_mod.AuthError):
+        auth_mod.resolve_codex_runtime_credentials()
+
+    assert auth_mod.get_provider_auth_state(provider) == rejected
+    assert (root / "auth.json").read_bytes() == before
+
+
 def test_the_key_does_nothing_in_the_default_profile(root, tmp_path, monkeypatch):
     (root / "config.yaml").write_text(OPT_OUT, encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
@@ -255,33 +271,60 @@ def test_removing_the_last_own_key_from_a_running_pool_is_saved_after_the_opt_ou
     assert left == [row_id for row_id in saved if row_id != own.id]
 
 
-def test_an_own_login_seeded_over_a_borrowed_row_is_not_saved_under_its_id(root, work):
-    """Saved so, turning the key on again would take it for a copy of the default profile's login."""
+def test_an_own_login_keeps_its_own_row_when_sharing_stops(root, work):
+    """A private sign-in must not inherit the default profile's row id or save failures there."""
     _write_store(root, pool={"openai-codex": [{**_codex_row("root"), "source": "device_code"}]})
+    before = (root / "auth.json").read_bytes()
     _write_store(work, providers={"openai-codex": {"tokens": {"access_token": "tok-work", "refresh_token": "ref-work"}}})
     pool = load_pool("openai-codex")
-    assert [(e.id, e.access_token) for e in pool.entries()] == [("row-root", "tok-work")]
+    (entry,) = pool.entries()
+    assert entry.id != "row-root" and entry.source == "device_code"
+    assert (entry.access_token, entry.refresh_token) == ("tok-work", "ref-work")
+    assert (root / "auth.json").read_bytes() == before
+    (work / "config.yaml").write_text(OPT_OUT, encoding="utf-8")
+
+    pool.mark_exhausted_and_rotate(status_code=429, api_key_hint="tok-work")
+
+    (row,) = _store(work)["credential_pool"]["openai-codex"]
+    assert row["id"] == entry.id and row["refresh_token"] == "ref-work"
+    assert row["last_status"] == "exhausted" and row["last_error_code"] == 429
+    assert (root / "auth.json").read_bytes() == before
+
+
+def test_an_older_running_pool_does_not_save_a_private_login_under_a_borrowed_id(root, work):
+    from agent.credential_pool import PooledCredential
+
+    _write_store(root, pool={"openai-codex": [{**_codex_row("root"), "source": "device_code"}]})
+    _write_store(work, providers={"openai-codex": {"tokens": {"access_token": "tok-work", "refresh_token": "ref-work"}}})
+    before = (root / "auth.json").read_bytes()
+    old = {**_codex_row("work"), "id": "row-root", "source": "device_code"}
+    pool = CredentialPool("openai-codex", [PooledCredential.from_dict("openai-codex", old)])
+    pool._borrowed_root_ids = {old["id"]}
     (work / "config.yaml").write_text(OPT_OUT, encoding="utf-8")
 
     pool.mark_exhausted_and_rotate(status_code=429, api_key_hint="tok-work")
 
     assert not _store(work).get("credential_pool")
+    assert _store(work)["providers"]["openai-codex"]["tokens"]["refresh_token"] == "ref-work"
+    assert (root / "auth.json").read_bytes() == before
 
 
 def test_an_own_login_written_into_the_default_profiles_row_stays_the_profiles_own(root, work):
-    """With the key on, loading saves this profile's token in the default profile's ``device_code`` row."""
+    """Older versions could have copied a private login into the default profile's device_code row."""
     from hermes_cli.login_inheritance import reads_default_profile_login
 
-    _write_store(root, pool={"openai-codex": [{**_codex_row("root"), "source": "device_code"}]})
+    legacy = {**_codex_row("work"), "id": "row-root", "source": "device_code"}
+    _write_store(root, pool={"openai-codex": [legacy]})
+    before = (root / "auth.json").read_bytes()
     _write_store(work, providers={"openai-codex": {"tokens": {"access_token": "tok-work", "refresh_token": "ref-work"}}})
-    load_pool("openai-codex")
-    assert _store(root)["credential_pool"]["openai-codex"][0]["access_token"] == "tok-work"
 
     pool = load_pool("openai-codex")
     assert not reads_default_profile_login("openai-codex")
     (work / "config.yaml").write_text(OPT_OUT, encoding="utf-8")
     entry = pool.select()
-    assert entry is not None and entry.access_token == "tok-work"
+    assert entry is not None and entry.id != legacy["id"]
+    assert (entry.access_token, entry.refresh_token) == ("tok-work", "ref-work")
+    assert (root / "auth.json").read_bytes() == before
 
 
 def test_an_own_nous_login_without_an_access_token_is_not_lent(root, work):

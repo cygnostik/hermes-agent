@@ -298,6 +298,138 @@ def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path
     assert json.loads(private_file.read_text(encoding="utf-8")) == store
 
 
+@pytest.mark.parametrize("transition", ["opt-out", "opt-in", "opt-in-between-polls", "login-between-polls", "unavailable", "unavailable-stable"])
+def test_running_codex_monitor_only_recovers_on_a_new_usable_login(tmp_path, monkeypatch, transition):
+    """A default sign-in is only a replacement if the profile can use it now."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    root = tmp_path / "root"
+    work = root / "profiles" / "work"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    provider = "openai-codex"
+
+    def share(enabled):
+        (work / "config.yaml").write_text(f"auth:\n  inherit_default_logins: {str(enabled).lower()}\n", encoding="utf-8")
+
+    def login(name):
+        tokens = {"access_token": name, "refresh_token": name + "-refresh"}
+        (root / "auth.json").write_text(json.dumps({"providers": {provider: {"tokens": tokens}}}), encoding="utf-8")
+
+    def health():
+        with bind_profile_scope(work):
+            return {h.provider: h for h in snapshot_provider_auth_health()}.get(provider)
+
+    share(transition != "opt-in")
+    login("first")
+    health()  # register the home before the first poll
+
+    def polls():
+        if transition in ("opt-out", "opt-in-between-polls"):
+            share(False)
+        elif transition == "login-between-polls":
+            login("rejected")
+        with bind_profile_scope(work):
+            if transition.startswith("unavailable"):
+                if transition == "unavailable":
+                    login("rejected")
+                with patch.object(mon, "_shared_auth_file", side_effect=ConfigBackendUnavailable("offline")):
+                    report_provider_auth_failure(provider, "HTTP 401")
+            else:
+                report_provider_auth_failure(provider, "HTTP 401")
+        if transition.startswith("opt-in"):
+            share(True)
+        elif transition == "login-between-polls":
+            login("first")
+        elif transition == "opt-out":
+            login("different-root")
+        yield False
+        if transition == "opt-out" or transition.startswith("unavailable"):
+            current = health()
+            assert current is not None and current.reason is StaleReason.API_REJECTED_401
+            if transition == "opt-out":
+                share(True)
+            else:
+                login("replacement")
+            yield False
+        yield True
+
+    stop = threading.Event()
+    with patch.object(stop, "wait", side_effect=polls()):
+        mon._monitor_loop(stop)
+    assert health().status is AuthHealthStatus.HEALTHY
+
+
+def test_unreadable_policy_during_401_survives_inconclusive_refresh(tmp_path, monkeypatch):
+    """A probe error cannot prove the login rejected during an outage has recovered."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    provider = "openai-codex"
+    monkeypatch.setattr(mon, "_current_home_path", lambda: tmp_path)
+    with patch.object(mon, "_shared_auth_file", side_effect=ConfigBackendUnavailable("offline")):
+        report_provider_auth_failure(provider, "HTTP 401")
+    retry = make_health(provider, AuthHealthStatus.STALE, reason=StaleReason.PROBE_UNREACHABLE)
+    with patch.object(mon, "verify_and_restore_provider_auth", return_value=retry):
+        assert report_provider_auth_restored(provider) == retry
+    with patch.object(mon, "evaluate_provider_auth_health", side_effect=lambda p, **kw: make_health(p, AuthHealthStatus.HEALTHY)):
+        mon._evaluate_home_once(tmp_path, attempt_refresh=True)
+    assert {h.provider: h for h in snapshot_provider_auth_health()}[provider] == retry
+
+
+@pytest.mark.parametrize("unavailable", [False, True], ids=["sharing-off", "config-unavailable"])
+def test_codex_monitor_only_clears_a_borrowers_rejection(tmp_path, monkeypatch, unavailable):
+    """A default sign-in should clear only the warning of a profile known to share that login."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli import config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_constants import get_hermes_home
+
+    root = tmp_path / "root"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    borrower, isolated = (root / "profiles" / name for name in ("borrower", "isolated"))
+    for home in (borrower, isolated):
+        home.mkdir(parents=True)
+    if not unavailable:
+        (isolated / "config.yaml").write_text("auth:\n  inherit_default_logins: false\n", encoding="utf-8")
+    provider = "openai-codex"
+    default_store = root / "auth.json"
+    default_store.write_text("{}", encoding="utf-8")
+    read_config = config.load_config_readonly
+    unavailable_reads = []
+
+    def config_for_home():
+        if get_hermes_home() == isolated:
+            unavailable_reads.append(True)
+            raise ConfigBackendUnavailable("unavailable")
+        return read_config()
+
+    def polls():
+        tokens = {"access_token": "new-at", "refresh_token": "new-rt"}
+        default_store.write_text(json.dumps({"providers": {provider: {"tokens": tokens}}}), encoding="utf-8")
+        yield False
+        yield True
+
+    stop = threading.Event()
+    with monkeypatch.context() as mp:
+        with bind_profile_scope(isolated):
+            if unavailable:
+                mp.setattr(config, "load_config_readonly", config_for_home)
+            report_provider_auth_failure(provider, "HTTP 401")
+        with bind_profile_scope(borrower):
+            report_provider_auth_failure(provider, "HTTP 401")
+        with patch.object(stop, "wait", side_effect=polls()):
+            mon._monitor_loop(stop)
+    if unavailable:
+        assert len(unavailable_reads) == 2  # The report and the proactive check, never every two seconds.
+    with bind_profile_scope(borrower):
+        assert next(h for h in snapshot_provider_auth_health() if h.provider == provider).status is AuthHealthStatus.HEALTHY
+    with bind_profile_scope(isolated):
+        assert {h.provider: h.reason for h in snapshot_provider_auth_health()}.get(provider) is StaleReason.API_REJECTED_401
+
+
 @pytest.mark.parametrize(
     ("probe_result", "resolve_error", "expected_status", "expected_reason"),
     [

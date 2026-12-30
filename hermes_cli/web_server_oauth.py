@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 from agent.deadline import poll_until
 from hermes_cli.cloud_agents import machines as cloud_machines
-from hermes_cli.login_inheritance import inherits_default_logins, login_inherited_from_root, store_holds_login
+from hermes_cli.login_inheritance import inherits_default_logins, login_inherited_from_root, profile_holds_login
 
 # Same logger the code used before extraction (record parity).
 _log = logging.getLogger("hermes_cli.web_server")
@@ -89,9 +89,9 @@ def _profile_owns_login(provider_id: str) -> bool:
     """The active profile has a sign-in of its own for *provider_id*, dead or alive, rather than the
     default profile's (or none). An agent CLI's login is always the profile's own."""
     from agent.anthropic_credentials import _get_hermes_oauth_file
-    from hermes_cli.auth import _load_auth_store, pool_is_per_profile
+    from hermes_cli.auth import pool_is_per_profile
 
-    return (pool_is_per_profile(provider_id) or store_holds_login(_load_auth_store(), provider_id)
+    return (pool_is_per_profile(provider_id) or profile_holds_login(provider_id)
             or (provider_id == "anthropic" and _get_hermes_oauth_file().exists()))
 
 

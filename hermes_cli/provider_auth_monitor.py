@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.provider_auth_health import (
     WATCHED_OAUTH_PROVIDERS,
     AuthHealthStatus,
@@ -29,6 +30,8 @@ HealthListener = Callable[[ProviderAuthHealth], None]
 
 _POLL_INTERVAL_SECONDS = 2.0
 _PROACTIVE_CHECK_INTERVAL_SECONDS = 120.0
+# None means no rejection. Real fingerprints are hex digests, empty strings or digest pairs.
+_UNKNOWN_LOGIN = "<unknown>"
 _MATERIAL_KEYS = ("id", "access_token", "refresh_token", "id_token", "expires_at", "expires_at_ms", "auth_type", "source")
 
 
@@ -75,7 +78,20 @@ def _register_watched_home(home: Optional[Path] = None) -> tuple[str, Optional[s
     return key, prof
 
 
-def _store_files_signature(home: Path) -> tuple[object, ...]:
+def _shared_auth_file(home: Path) -> Optional[Path]:
+    """Use the watched profile's login policy even when polling from the launch profile."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli.auth import _global_auth_file_path
+
+    if home == _current_home_path():
+        return _global_auth_file_path()
+    with bind_profile_scope(home, hydrate_secrets=False, defer_terminal=True):
+        return _global_auth_file_path()
+
+
+def _store_files_signature(home: Path, shared_file: Optional[Path]) -> tuple[object, ...]:
+    from hermes_cli.config_backend import config_version_or_none
+    from hermes_cli.home_layout import HomeLayout
     from hermes_constants import get_default_hermes_root
     from utils.files import file_signature
 
@@ -85,9 +101,10 @@ def _store_files_signature(home: Path) -> tuple[object, ...]:
         except OSError:
             return None
 
-    root = get_default_hermes_root(home=home)
-    shared = _sig(root / "auth.json") if root != home else None
-    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json"), shared
+    shared = _sig(shared_file) if shared_file is not None else None
+    # Only named profiles have a sharing policy. Use the configured backend's revision.
+    policy = None if home == get_default_hermes_root(home=home) else config_version_or_none(HomeLayout.for_home(home).config_file)
+    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json"), shared, policy
 
 
 def register_health_listener(listener: HealthListener) -> Callable[[], None]:
@@ -146,7 +163,16 @@ def _publish_if_changed(
     key = (home_key, health.provider)
     resolved_home = owner_home.resolve() if owner_home is not None else _current_home_path()
     is_401 = _is_live_401(health)
-    rejected_fp = _all_provider_fingerprints(resolved_home).get(health.provider, "") if is_401 else None
+    rejected_fp = None
+    if is_401:
+        try:
+            shared_file = _shared_auth_file(resolved_home)
+        except ConfigBackendUnavailable:
+            # A later inconclusive Refresh must still preserve this rejection.
+            rejected_fp = _UNKNOWN_LOGIN
+            logger.debug("Cannot identify rejected login for %s without profile config", home_key)
+        else:
+            rejected_fp = _all_provider_fingerprints(resolved_home, shared_file).get(health.provider, "")
 
     with _state_lock:
         slot = _slots.setdefault(key, _KeySlot())
@@ -167,8 +193,7 @@ def _publish_if_changed(
         same = prev is not None and prev.status == health.status and prev.reason == health.reason and prev.detail == health.detail
         if is_401:
             slot.rev += 1
-            if rejected_fp is not None:
-                slot.rejected_fp = rejected_fp
+            slot.rejected_fp = rejected_fp
         if same and not force:
             return False
         slot.health = health
@@ -296,6 +321,8 @@ def _evaluate_home_once(home: Path, *, attempt_refresh: bool, changed_providers:
                     continue
                 except Exception:
                     logger.warning("Provider auth monitor check failed for %s", provider, exc_info=True)
+    except ConfigBackendUnavailable:
+        logger.debug("Skipping auth check for %s while its config is unavailable", home)
     except Exception:
         logger.warning("Provider auth monitor home scope failed for %s", home, exc_info=True)
 
@@ -312,15 +339,15 @@ def _read_json_dict(path: Path) -> dict[str, object]:
         return {}
 
 
-def _codex_login_material(home: Path, root: Path, store: dict[str, object]) -> tuple[object, object]:
+def _codex_login_material(shared_file: Optional[Path], store: dict[str, object]) -> tuple[object, object]:
     """Track available logins without mistaking a seeded mirror for a new sign-in."""
     from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
     from hermes_cli.auth_codex import _pool_entries
     from hermes_cli.auth_oauth_grants import profile_provider_state, store_owns_pool_provider
 
     provider = "openai-codex"
-    if root != home and not store_owns_pool_provider(store, provider):
-        root_store = _read_json_dict(root / "auth.json")
+    if shared_file is not None and not store_owns_pool_provider(store, provider):
+        root_store = _read_json_dict(shared_file)
         state, _ = profile_provider_state(store, provider, lambda: root_store)
         store = root_store
     else:
@@ -332,9 +359,7 @@ def _codex_login_material(home: Path, root: Path, store: dict[str, object]) -> t
     return state, rows
 
 
-def _all_provider_fingerprints(home: Path) -> dict[str, str]:
-    from hermes_constants import get_default_hermes_root
-
+def _all_provider_fingerprints(home: Path, shared_file: Optional[Path]) -> dict[str, str]:
     auth_raw = _read_json_dict(home / "auth.json")
     raw_p, raw_pools = auth_raw.get("providers"), auth_raw.get("credential_pool")
     providers_map: dict[str, object] = raw_p if isinstance(raw_p, dict) else {}
@@ -351,10 +376,9 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
         return d
 
     out: dict[str, str] = {}
-    root = get_default_hermes_root(home=home)
     for p in WATCHED_OAUTH_PROVIDERS:
         if p == "openai-codex":
-            state, rows = _codex_login_material(home, root, auth_raw)
+            state, rows = _codex_login_material(shared_file, auth_raw)
         else:
             state, rows = providers_map.get(p), pools_map.get(p)
         base = _sha256_json({
@@ -369,37 +393,60 @@ def _monitor_loop(stop_event: threading.Event) -> None:
     last_sigs: dict[str, tuple[object, ...]] = {}
     last_fps: dict[tuple[str, str], str] = {}
     last_proactive: dict[str, float] = {}
+    shared_files: dict[str, Optional[Path]] = {}
     while not stop_event.is_set():
         now = time.monotonic()
         with _state_lock:
             homes = dict(_watched_homes)
+            unconfirmed = {key for (key, _), slot in _slots.items() if slot.rejected_fp == _UNKNOWN_LOGIN}
         if not homes:
             default_home = _current_home_path()
             homes = {_register_watched_home(default_home)[0]: default_home}
         for home_key, home in homes.items():
             if stop_event.is_set():
                 return
+            proactive = home_key not in last_proactive or now - last_proactive[home_key] >= _PROACTIVE_CHECK_INTERVAL_SECONDS
+            if not proactive and home_key not in shared_files:
+                continue  # Do not retry an unavailable config backend every two seconds.
+            prev_sig = last_sigs.get(home_key)
+            baseline = home_key in unconfirmed
             try:
-                sig = _store_files_signature(home)
+                shared_file = shared_files.get(home_key)
+                sig = _store_files_signature(home, shared_file)
+                if proactive or baseline or sig != prev_sig:
+                    # A profile can change its sharing setting while the monitor is running.
+                    current = _shared_auth_file(home)
+                    if current != shared_file:
+                        shared_file = current
+                        sig = _store_files_signature(home, shared_file)
+                    shared_files[home_key] = shared_file
+            except ConfigBackendUnavailable:
+                # Retry this profile on its next health check. Others can still recover now.
+                shared_files.pop(home_key, None)
+                last_proactive[home_key] = now
+                continue
             except Exception:
                 logger.debug("Could not stat credential files for %s", home_key, exc_info=True)
                 continue
-            prev_sig = last_sigs.get(home_key)
             last_sigs[home_key] = sig
-            if prev_sig is None or sig != prev_sig:
+            if baseline or sig != prev_sig:
                 changed: set[str] = set()
-                for p, fp in _all_provider_fingerprints(home).items():
+                for p, fp in _all_provider_fingerprints(home, shared_file).items():
                     prev_fp = last_fps.get((home_key, p))
                     last_fps[(home_key, p)] = fp
                     with _state_lock:
-                        rej = _slots[(home_key, p)].rejected_fp if (home_key, p) in _slots else None
-                    if (prev_sig is None and rej is not None and fp != rej) or (
-                        prev_sig is not None and fp != (prev_fp or "") and (rej is None or fp != rej)
-                    ):
+                        slot = _slots.get((home_key, p))
+                        if slot and slot.rejected_fp == _UNKNOWN_LOGIN:
+                            # The config was unavailable at rejection. The first readable login may be the rejected one.
+                            slot.rejected_fp = fp
+                        rej = slot.rejected_fp if slot else None
+                    # A login may have changed twice between polls. Compare with the one that failed.
+                    reference = rej if rej is not None else prev_fp
+                    if reference is not None and fp != reference:
                         changed.add(p)
                 if changed:
                     _evaluate_home_once(home, attempt_refresh=False, changed_providers=changed)
-            if now - last_proactive.get(home_key, 0.0) >= _PROACTIVE_CHECK_INTERVAL_SECONDS:
+            if proactive:
                 last_proactive[home_key] = now
                 _evaluate_home_once(home, attempt_refresh=True)
         if stop_event.wait(_POLL_INTERVAL_SECONDS):

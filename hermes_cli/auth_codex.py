@@ -265,9 +265,9 @@ def _recover_codex_tokens_from_cli(
     from agent.credential_pool import _codex_principal_identity
     from agent.credential_sources import adopt_external_logins_enabled
     from hermes_cli.auth import (
-        _global_auth_file_path, _import_codex_cli_tokens, _provider_state_in,
-        _provider_state_transaction, _save_codex_tokens)
+        _import_codex_cli_tokens, _provider_state_in, _provider_state_transaction, _save_codex_tokens)
     from hermes_cli.auth_oauth_grants import codex_pool_quarantined
+    from hermes_cli.login_inheritance import root_auth_file_path
     if not adopt_external_logins_enabled():
         return None
     imported = _import_codex_cli_tokens()
@@ -279,7 +279,7 @@ def _recover_codex_tokens_from_cli(
     observed = _stripped(observed_access_token) or None
     with _provider_state_transaction("openai-codex") as (store, state, _source):
         # A cleared private login has no identity left to compare with the CLI account.
-        if (observed is None and _global_auth_file_path() is not None
+        if (observed is None and root_auth_file_path() is not None
                 and codex_pool_quarantined(_provider_state_in(store, "openai-codex"))):
             return None
         stored = (state or {}).get("tokens")
