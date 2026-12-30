@@ -52,8 +52,8 @@ from hermes_cli.auth_device_flow import (
 default_httpx_verify = _default_verify
 from hermes_cli.auth_oauth_grants import (
     SINGLE_USE_REFRESH_POOL_PROVIDERS, _oauth_heal_clean_marks, _oauth_heal_notices,
-    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants,
-    strip_cloned_single_use_oauth_grants, uses_single_use_refresh_grants)
+    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants, profile_provider_state,
+    store_owns_pool_provider, strip_cloned_single_use_oauth_grants, uses_single_use_refresh_grants)
 from hermes_cli.auth_nous import (
     NOUS_SESSION_TERMINAL, NOUS_SESSION_UNKNOWN, NOUS_SESSION_VALID, _ALLOWED_NOUS_INFERENCE_HOSTS,
     _agent_key_is_usable, _apply_nous_refreshed_tokens, _assert_nous_inference_jwt_usable,
@@ -804,11 +804,10 @@ def _load_provider_state_with_source(
 
     Refresh paths that rotate single-use OAuth refresh tokens must write the updated chain back to
     the same store they read."""
-    state = _provider_state_in(auth_store, provider_id)
-    if state is not None:
-        return state, _auth_file_path()
-    global_state = _provider_state_in(_load_global_auth_store(), provider_id)
-    return (global_state, _global_auth_file_path()) if global_state is not None else (None, None)
+    state, inherited = profile_provider_state(auth_store, provider_id, _load_global_auth_store)
+    if state is None:
+        return None, None
+    return state, _global_auth_file_path() if inherited else _auth_file_path()
 
 
 def _load_provider_state(auth_store: dict[str, Any], provider_id: str) -> Optional[dict[str, Any]]:
@@ -819,7 +818,7 @@ def _load_provider_state(auth_store: dict[str, Any], provider_id: str) -> Option
 
 @contextmanager
 def _provider_state_transaction(
-        provider_id: str, timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS):
+        provider_id: str, timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS, *, borrowed: bool = False):
     """Lock the active auth store and any global fallback source, in that order.
 
     Re-reading the source after its lock is acquired prevents stale refreshes and whole-file lost
@@ -827,7 +826,8 @@ def _provider_state_transaction(
     to BOTH locks: a transaction that spans a network call must let waiters outlive that call."""
     with _auth_store_lock(timeout_seconds):
         auth_store = _load_auth_store()
-        state, source_path = _load_provider_state_with_source(auth_store, provider_id)
+        # A borrowed row belongs to root even if this profile has an incomplete login.
+        state, source_path = _load_provider_state_with_source({} if borrowed else auth_store, provider_id)
         if source_path is None or _same_path(source_path, _auth_file_path()):
             yield auth_store, state, source_path
             return
@@ -923,24 +923,22 @@ def read_credential_pool(provider_id: None = None) -> dict[str, Any]: ...
 @overload
 def read_credential_pool(provider_id: str) -> list[Any]: ...
 def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any] | list[Any]:
-    """Return the persisted credential pool, or one provider slice (global auth.json fallback per provider when empty)."""
-    pool = raw if isinstance(raw := _load_auth_store().get("credential_pool"), dict) else {}
+    """Read the persisted pool, borrowing root rows only for providers the profile does not own."""
+    store = _load_auth_store()
+    pool = raw if isinstance(raw := store.get("credential_pool"), dict) else {}
     global_pool = graw if isinstance(graw := _load_global_auth_store().get("credential_pool"), dict) else {}
     if provider_id is None:
         merged = dict(pool)
         for gp_key, gp_entries in global_pool.items():
-            existing = merged.get(gp_key)
             if not (isinstance(gp_entries, list) and gp_entries):
                 continue
-            if not (isinstance(existing, list) and existing) and not pool_is_per_profile(gp_key):  # profile wins
+            if not store_owns_pool_provider(store, gp_key) and not pool_is_per_profile(gp_key):
                 merged[gp_key] = list(gp_entries)
         return merged
 
-    provider_entries = pool.get(provider_id)
-    if isinstance(provider_entries, list) and provider_entries:
-        return list(provider_entries)
-    global_entries = global_pool.get(provider_id) if not pool_is_per_profile(provider_id) else None  # agent-CLI logins
-    return list(global_entries) if isinstance(global_entries, list) else []
+    local = store_owns_pool_provider(store, provider_id) or pool_is_per_profile(provider_id)
+    entries = (pool if local else global_pool).get(provider_id)
+    return list(entries) if isinstance(entries, list) else []
 
 
 _POOL_STATUS_FIELDS = (

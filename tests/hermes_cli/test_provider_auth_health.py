@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -177,6 +178,124 @@ def test_property_cli_notice_freshness_and_profile_isolation(events):
                     assert restored is not None and "reconnected" in format_restored_cli_notice(restored)
         if status == "stale":
             assert provider in format_stale_cli_notice(payload) or "hermes auth add" in format_stale_cli_notice(payload)
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["local", "root-pool"])
+@pytest.mark.parametrize(
+    ("row_state", "expected"),
+    [
+        pytest.param({"last_status": "ok"}, AuthHealthStatus.HEALTHY, id="live"),
+        pytest.param({"last_status": "dead"}, AuthHealthStatus.STALE, id="dead"),
+        pytest.param(
+            {"last_status": "exhausted", "last_error_code": 429, "last_error_reset_at": 4102444800},
+            AuthHealthStatus.HEALTHY, id="quota-cooldown",
+        ),
+    ],
+)
+def test_codex_health_checks_independent_login_after_singleton_quarantine(
+    tmp_path, monkeypatch, row_state, expected, inherited,
+):
+    """A profile's rejected singleton says nothing about a local or inherited pool login (#175640)."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "work"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    marker = {"relogin_required": True, "code": "refresh_token_reused", "message": "old failure"}
+    row = {
+        "id": "other", "source": "manual:device_code", "auth_type": "oauth",
+        "access_token": "other-at", "refresh_token": "other-rt", **row_state,
+    }
+    pool = {"openai-codex": [row]}
+    marker_state = {"openai-codex": {"tokens": {}, "last_auth_error": marker}}
+    root_file, profile_file = root / "auth.json", profile / "auth.json"
+    root_file.write_text(json.dumps({"version": 1, "credential_pool": pool if inherited else {}}), encoding="utf-8")
+    profile_file.write_text(json.dumps({
+        "version": 1, "providers": marker_state, "credential_pool": {} if inherited else pool,
+    }), encoding="utf-8")
+    before = root_file.read_bytes(), profile_file.read_bytes()
+
+    health = evaluate_provider_auth_health("openai-codex", attempt_refresh=False)
+
+    assert health.status is expected
+    if expected is AuthHealthStatus.STALE:
+        assert health.reason is StaleReason.REFRESH_REJECTED
+        assert health.detail == "old failure"
+    else:
+        assert health.reason is None
+        assert health.detail == ""
+    assert (root_file.read_bytes(), profile_file.read_bytes()) == before
+
+
+@pytest.mark.parametrize("private_pool", [False, True], ids=["private-singleton", "private-pool"])
+@pytest.mark.parametrize("login_path", ["sign-in", "sign-in-after-rejection", "auth-add", "auth-add-after-401"])
+def test_codex_monitor_picks_up_root_login_without_clearing_private_401(tmp_path, monkeypatch, login_path, private_pool):
+    """One root sign-in should recover a running borrower on the next file poll (#175640)."""
+    from agent.runtime_scope import bind_profile_scope
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tmp_path / "root"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    borrower, private = (root / "profiles" / name for name in ("work", "private"))
+    for home in (borrower, private):
+        home.mkdir(parents=True)
+    provider = "openai-codex"
+    rejected = {"tokens": {}, "last_auth_error": {"relogin_required": True, "message": "old rejection"}}
+    if login_path == "auth-add-after-401":
+        rejected = {"tokens": {"access_token": "old-at", "refresh_token": "old-rt"}}
+    root_file = root / "auth.json"
+    root_file.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
+    if login_path == "sign-in-after-rejection":
+        (borrower / "auth.json").write_bytes(root_file.read_bytes())
+    owned = {"access_token": "private-at", "refresh_token": "private-rt"}
+    store = {"providers": {provider: {"tokens": owned}}}
+    if private_pool:
+        row = {"id": "private", "auth_type": "oauth", "source": "manual:device_code", **owned}
+        store = {"credential_pool": {provider: [row]}}
+    private_file = private / "auth.json"
+    private_file.write_text(json.dumps(store), encoding="utf-8")
+
+    def codex_health(home):
+        with bind_profile_scope(home):
+            return next(h for h in snapshot_provider_auth_health() if h.provider == provider)
+
+    if login_path == "auth-add-after-401":
+        with bind_profile_scope(borrower):
+            report_provider_auth_failure(provider, "HTTP 401")
+    else:
+        assert codex_health(borrower).reason is StaleReason.REFRESH_REJECTED
+    with bind_profile_scope(private):
+        report_provider_auth_failure(provider, "HTTP 401")
+
+    tokens = {"access_token": "new-at", "refresh_token": "new-rt"}
+    login = {"providers": {provider: {"tokens": tokens}}}
+    if login_path in ("auth-add", "auth-add-after-401"):
+        row = {"id": "new", "auth_type": "oauth", "source": "manual:device_code", **tokens}
+        login = {"providers": {provider: rejected}, "credential_pool": {provider: [row]}}
+
+    def polls():
+        if login_path == "auth-add-after-401":
+            # Loading the pool seeds a mirror without changing the rejected login.
+            from agent.credential_pool import load_pool
+
+            with bind_profile_scope(root):
+                load_pool(provider)
+            yield False
+            assert codex_health(borrower).reason is StaleReason.API_REJECTED_401
+        root_file.write_text(json.dumps(login), encoding="utf-8")
+        yield False
+        yield True
+
+    stop = threading.Event()
+    with patch.object(stop, "wait", side_effect=polls()):
+        mon._monitor_loop(stop)
+    assert codex_health(borrower).status is AuthHealthStatus.HEALTHY
+    assert codex_health(private).reason is StaleReason.API_REJECTED_401
+    assert json.loads(private_file.read_text(encoding="utf-8")) == store
 
 
 @pytest.mark.parametrize(

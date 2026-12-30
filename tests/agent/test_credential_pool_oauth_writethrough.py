@@ -16,6 +16,7 @@ real on-disk auth stores (profile + root under ``tmp_path``) rather than
 mocking the save boundary, so they exercise the actual atomic write path.
 """
 
+from dataclasses import replace
 import json
 import threading
 import time
@@ -251,6 +252,59 @@ def test_write_through_fires_on_every_refresh_not_just_first(
         "The old code self-disabled write-through here (#74339)"
     )
     assert root_tokens["refresh_token"] == "rf2"
+
+
+@pytest.mark.parametrize("borrowed", [False, True], ids=["profile", "root"])
+def test_codex_pool_rotation_clears_relogin_marker_in_owning_store(
+    profile_and_root, monkeypatch, borrowed
+):
+    """A pool rotation bypasses _save_codex_tokens but repairs the same grant (#176874)."""
+    profile, root = profile_and_root
+    monkeypatch.setattr(CP, "_global_auth_file_path", lambda: root)
+    provider = "openai-codex"
+    owner, other = (root, profile) if borrowed else (profile, root)
+    old = _entry(provider, id="c1", access_token="old-ac", refresh_token="old-rf")
+    _write_store(other, {"version": 1})
+    _write_store(owner, {
+        "version": 1,
+        "providers": {provider: {
+            "tokens": {"access_token": old.access_token, "refresh_token": old.refresh_token},
+            "last_auth_error": {"relogin_required": True, "code": "refresh_token_reused"},
+        }},
+        "credential_pool": {provider: [old.to_dict()]},
+    })
+
+    updated = replace(old, access_token="new-ac", refresh_token="new-rf", last_refresh="2026-08-16T00:00:00Z")
+    CredentialPool(provider, [old])._commit_rotation(old, updated)
+
+    saved = _read_store(owner)
+    state = saved["providers"][provider]
+    row = saved["credential_pool"][provider][0]
+    assert state["tokens"] == {"access_token": "new-ac", "refresh_token": "new-rf"}
+    assert all(row[key] == token for key, token in state["tokens"].items())
+    assert state["last_refresh"] == updated.last_refresh
+    assert "last_auth_error" not in state
+    assert _read_store(other) == {"version": 1}
+
+
+@pytest.mark.parametrize(("source", "tokens"), [
+    ("manual:device_code", {}),
+    ("device_code", {"refresh_token": "peer-rf"}),
+])
+def test_unrelated_codex_pool_rotation_preserves_relogin_marker(profile_and_root, source, tokens):
+    """Neither a separate login nor a stale writer can dismiss the owner's failure."""
+    profile, _ = profile_and_root
+    provider = "openai-codex"
+    state = {
+        "tokens": tokens,
+        "last_auth_error": {"relogin_required": True, "code": "refresh_token_reused"},
+    }
+    _write_store(profile, {"version": 1, "providers": {provider: state}})
+    old = replace(_entry(provider, id="c1", access_token="old-ac", refresh_token="old-rf"), source=source)
+    updated = replace(old, access_token="new-ac", refresh_token="new-rf")
+    CredentialPool(provider, [old])._commit_rotation(old, updated)
+
+    assert _read_store(profile)["providers"][provider] == state
 
 
 def test_hermes_pkce_refresh_writes_back_to_singleton(tmp_path, monkeypatch):

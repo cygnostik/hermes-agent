@@ -31,6 +31,7 @@ from agent.credential_pool.entries import (
 from agent.credential_pool.pool import (
     _TOKENS_SINGLETON_PROVIDERS,
     CredentialPool,
+    _pool_provider_state,
     _profile_owns_pool_provider,
 )
 from agent.credential_pool.providers import (
@@ -383,7 +384,7 @@ def _seed_tokens_singleton(seed: _Seeder, auth_store: dict[str, Any]) -> None:
     Codex CLI / VS Code causes refresh_token_reused races. Adoption is an
     explicit one-time prompt via `hermes auth openai-codex`.
     """
-    state, source_path = _load_provider_state_with_source(auth_store, seed.provider)
+    state, source_path = _pool_provider_state(auth_store, seed.provider, bool(seed.entries))
     if owned_profile_reads_root_state(auth_store, seed.provider, source_path):
         return
     tokens = state.get("tokens") if isinstance(state, dict) else None
@@ -693,7 +694,10 @@ def load_pool(provider: str) -> CredentialPool:
         pool._persist_loaded(sorted(disk_ids - {entry.id for entry in entries}), reordered=reordered)
     # Remember the root's borrowed rows so a later ``add_entry`` in this
     # profile leaves them out of the profile's own store (#100339).
-    # No disk rows -> nothing borrowed; the ``set()`` default already applies.
+    # A Codex device-code grant may have been borrowed from just the root
+    # singleton, before the root itself ever loaded a pool.
+    if provider == "openai-codex" and pool._store_seen is None:
+        pool._borrowed_root_ids.update(e.id for e in entries if e.source == "device_code" and e.refresh_token)
     if uses_single_use_refresh_grants(provider) and disk_ids:
         # Reuse the pre-persist ownership answer unless _persist() just rewrote
         # the store (it can give the profile its own rows); nothing else between
@@ -701,5 +705,5 @@ def load_pool(provider: str) -> CredentialPool:
         if changed:
             owns_provider = _profile_owns_pool_provider(provider)
         if not owns_provider:
-            pool._borrowed_root_ids = set(disk_ids)
+            pool._borrowed_root_ids.update(disk_ids)
     return pool

@@ -236,6 +236,7 @@ def _save_codex_tokens(
         previous_singleton_tokens = (
             state.get("tokens") if isinstance(state.get("tokens"), dict) else None)
         state.update(tokens=tokens, last_refresh=last_refresh, auth_mode="chatgpt")
+        state.pop("last_auth_error", None)  # it described the grant these tokens replace
         if label and str(label).strip():
             state["label"] = str(label).strip()
         target_store, target_path = auth_store, None
@@ -263,7 +264,10 @@ def _recover_codex_tokens_from_cli(
     """
     from agent.credential_pool import _codex_principal_identity
     from agent.credential_sources import adopt_external_logins_enabled
-    from hermes_cli.auth import _import_codex_cli_tokens, _provider_state_transaction, _save_codex_tokens
+    from hermes_cli.auth import (
+        _global_auth_file_path, _import_codex_cli_tokens, _provider_state_in,
+        _provider_state_transaction, _save_codex_tokens)
+    from hermes_cli.auth_oauth_grants import codex_pool_quarantined
     if not adopt_external_logins_enabled():
         return None
     imported = _import_codex_cli_tokens()
@@ -273,7 +277,11 @@ def _recover_codex_tokens_from_cli(
             and _stripped(imported.get("refresh_token"))):
         return None
     observed = _stripped(observed_access_token) or None
-    with _provider_state_transaction("openai-codex") as (_store, state, _source):
+    with _provider_state_transaction("openai-codex") as (store, state, _source):
+        # A cleared private login has no identity left to compare with the CLI account.
+        if (observed is None and _global_auth_file_path() is not None
+                and codex_pool_quarantined(_provider_state_in(store, "openai-codex"))):
+            return None
         stored = (state or {}).get("tokens")
         stored = stored if isinstance(stored, dict) else {}
         if (_stripped(stored.get("access_token")) or None) != observed:
@@ -1251,20 +1259,20 @@ def _pool_codex_credential(exclude_access_tokens: Collection[str] = ()) -> tuple
 
 def _codex_singleton_is_refreshable() -> bool:
     """True when the stored singleton has a refresh grant runtime has not terminally rejected."""
-    from hermes_cli.auth import _load_auth_store, _load_provider_state, _nonempty_str
+    from hermes_cli.auth import _load_auth_store, _load_provider_state
     try:
         raw = (_load_provider_state(_load_auth_store(), "openai-codex") or {}).get("tokens")
     except (OSError, ValueError, AuthError):
         return False
-    if not isinstance(raw, dict) or not _nonempty_str(raw.get("refresh_token")):
-        return False
-    return _refresh_grant_fingerprint(raw.get("refresh_token")) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+    return isinstance(raw, dict) and _codex_grant_is_refreshable(raw.get("refresh_token"))
 
 
-def _pool_row_is_refreshable(entry: dict[str, Any]) -> bool:
+def _codex_grant_is_refreshable(refresh_token: Any) -> bool:
+    """A grant rejected by the singleton stays rejected when mirrored in the pool."""
     from hermes_cli.auth import _nonempty_str
-    rt = entry.get("refresh_token")
-    return _nonempty_str(rt) and _refresh_grant_fingerprint(rt) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+
+    return _nonempty_str(refresh_token) and _refresh_grant_fingerprint(refresh_token) not in _TERMINALLY_REJECTED_CODEX_GRANTS
+
 
 def resolve_codex_catalog_credentials() -> tuple[str, str]:
     """``(access_token, base_url)`` for read-only model-catalog discovery; ``("", "")`` when none.
@@ -1313,7 +1321,7 @@ def resolve_codex_catalog_credentials() -> tuple[str, str]:
     # When the expired primary pool row can still refresh, direct runtime resolution refreshes
     # and selects it — so do not advertise another account's gated models in its place.
     if primary[0] and primary_source == "credential_pool" and any(
-        _stripped(e.get("access_token")) == primary[0] and _pool_row_is_refreshable(e)
+        _stripped(e.get("access_token")) == primary[0] and _codex_grant_is_refreshable(e.get("refresh_token"))
         for e in non_cooling
     ):
         return primary

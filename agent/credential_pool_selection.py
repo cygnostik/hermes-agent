@@ -113,6 +113,8 @@ def borrowed_pool_root(provider: str) -> Optional[Path]:
 
 
 class CredentialPoolSelectionMixin:
+    provider: str
+
     # The store's view of each row this pool owns, as last read or written (id -> health stamp), or None while it holds
     # rows it does not own (a profile reading the root's pool through the fallback), whose membership it never decides.
     _store_seen: Optional[dict] = None
@@ -194,6 +196,9 @@ class CredentialPoolSelectionMixin:
             state.stores.close()  # the stack ``_regain_pool_lock`` may have replaced
             state.stores = outer
 
+    def _borrowed_codex_row(self, entry: PooledCredential) -> bool:
+        return self.provider == "openai-codex" and entry.id in getattr(self, "_borrowed_root_ids", ())
+
     def _store_can_save_rotation(self, entry: PooledCredential) -> bool:
         """False when the store this row's rotation is saved to cannot take the save (#162931, #151973).
 
@@ -208,6 +213,8 @@ class CredentialPoolSelectionMixin:
         if self.provider == "nous" or entry.source == "claude_code" or not uses_single_use_refresh_grants(self.provider):
             return True
         root = borrowed_pool_root(self.provider)
+        if root is None and self._borrowed_codex_row(entry):
+            return False  # A private login replaced this borrowed pool while the request was in flight.
         singleton = _singleton_target_for_entry(self, entry)
         if singleton is None and self.provider == "anthropic" and entry.source == "hermes_pkce":
             from agent.anthropic_credentials import _get_hermes_oauth_file

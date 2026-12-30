@@ -75,7 +75,8 @@ def _register_watched_home(home: Optional[Path] = None) -> tuple[str, Optional[s
     return key, prof
 
 
-def _store_files_signature(home: Path) -> tuple[object, object]:
+def _store_files_signature(home: Path) -> tuple[object, ...]:
+    from hermes_constants import get_default_hermes_root
     from utils.files import file_signature
 
     def _sig(p: Path) -> object:
@@ -84,7 +85,9 @@ def _store_files_signature(home: Path) -> tuple[object, object]:
         except OSError:
             return None
 
-    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json")
+    root = get_default_hermes_root(home=home)
+    shared = _sig(root / "auth.json") if root != home else None
+    return _sig(home / "auth.json"), _sig(home / ".anthropic_oauth.json"), shared
 
 
 def register_health_listener(listener: HealthListener) -> Callable[[], None]:
@@ -309,7 +312,29 @@ def _read_json_dict(path: Path) -> dict[str, object]:
         return {}
 
 
+def _codex_login_material(home: Path, root: Path, store: dict[str, object]) -> tuple[object, object]:
+    """Track available logins without mistaking a seeded mirror for a new sign-in."""
+    from hermes_cli.auth import _credential_token_pair, _nonempty_str, _provider_state_in
+    from hermes_cli.auth_codex import _pool_entries
+    from hermes_cli.auth_oauth_grants import profile_provider_state, store_owns_pool_provider
+
+    provider = "openai-codex"
+    if root != home and not store_owns_pool_provider(store, provider):
+        root_store = _read_json_dict(root / "auth.json")
+        state, _ = profile_provider_state(store, provider, lambda: root_store)
+        store = root_store
+    else:
+        state = _provider_state_in(store, provider)
+    rows = _pool_entries(store, provider)
+    pair = _credential_token_pair(state.get("tokens") if state else None)
+    if rows and all(map(_nonempty_str, pair)):
+        rows = [row for row in rows if _credential_token_pair(row) != pair]
+    return state, rows
+
+
 def _all_provider_fingerprints(home: Path) -> dict[str, str]:
+    from hermes_constants import get_default_hermes_root
+
     auth_raw = _read_json_dict(home / "auth.json")
     raw_p, raw_pools = auth_raw.get("providers"), auth_raw.get("credential_pool")
     providers_map: dict[str, object] = raw_p if isinstance(raw_p, dict) else {}
@@ -326,18 +351,22 @@ def _all_provider_fingerprints(home: Path) -> dict[str, str]:
         return d
 
     out: dict[str, str] = {}
+    root = get_default_hermes_root(home=home)
     for p in WATCHED_OAUTH_PROVIDERS:
-        rows = pools_map.get(p)
+        if p == "openai-codex":
+            state, rows = _codex_login_material(home, root, auth_raw)
+        else:
+            state, rows = providers_map.get(p), pools_map.get(p)
         base = _sha256_json({
-            "provider": _mat(providers_map.get(p)),
+            "provider": _mat(state),
             "pool": [{k: r.get(k) for k in _MATERIAL_KEYS if k in r} for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)],
-        }) if auth_raw else ""
+        }) if auth_raw or state or rows else ""
         out[p] = f"{base}|{ant_fp}" if p == "anthropic" else base
     return out
 
 
 def _monitor_loop(stop_event: threading.Event) -> None:
-    last_sigs: dict[str, tuple[object, object]] = {}
+    last_sigs: dict[str, tuple[object, ...]] = {}
     last_fps: dict[tuple[str, str], str] = {}
     last_proactive: dict[str, float] = {}
     while not stop_event.is_set():

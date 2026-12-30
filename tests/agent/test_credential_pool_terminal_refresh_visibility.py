@@ -118,6 +118,234 @@ def _write_codex_store(home, singleton_tokens: dict, manual_tokens: dict) -> Non
     (home / "auth.json").write_text(json.dumps({"version": 1, "active_provider": "openai-codex", "providers": {"openai-codex": {"tokens": singleton_tokens, "auth_mode": "chatgpt"}}, "credential_pool": {"openai-codex": [{"id": "singleton", "label": "device_code", "auth_type": "oauth", "priority": 0, "source": "device_code", **singleton_tokens}, {"id": "manual", "label": "manual", "auth_type": "oauth", "priority": 1, "source": "manual:device_code", **manual_tokens}]}}), encoding="utf-8")
 
 
+@pytest.mark.parametrize("layout", ["singleton", "with-pool-mirror", "with-manual-alias"])
+def test_borrowed_codex_rejection_and_relogin_follow_the_root(tmp_path, monkeypatch, layout):
+    """A borrower must neither keep selecting the rejected grant nor shadow the next root login."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli import auth
+    from hermes_cli.provider_auth_health import AuthHealthStatus, evaluate_provider_auth_health
+
+    root = tmp_path / "root"
+    borrower = root / "profiles" / "work"
+    borrower.mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    provider = "openai-codex"
+    old = {"access_token": _codex_jwt("a", "first", time.time() + 3600), "refresh_token": "old-rt"}
+    fresh = {"access_token": _codex_jwt("a", "second", time.time() + 3600), "refresh_token": "new-rt"}
+    if layout == "with-manual-alias":
+        _write_codex_store(root, old, old)
+    else:
+        auth._save_codex_tokens(old)
+    if layout == "with-pool-mirror":
+        load_pool(provider)
+
+    attempts = []
+
+    def reject(*args, **kwargs):
+        attempts.append(True)
+        raise auth.AuthError("Expired", provider=provider, code="invalid_grant", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", reject)
+    with bind_profile_scope(borrower):
+        pool = load_pool(provider)
+        assert pool.select().access_token == old["access_token"]
+        sibling = load_pool(provider)
+        assert pool.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert pool.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert sibling.try_refresh_matching(api_key_hint=old["access_token"]) is None
+        assert len(attempts) == 1
+        assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.STALE
+        assert load_pool(provider).select() is None
+        assert provider not in auth._load_auth_store().get("providers", {})
+
+    assert auth.get_provider_auth_state(provider)["last_auth_error"]["relogin_required"] is True
+    auth._save_codex_tokens(fresh)
+    with bind_profile_scope(borrower):
+        assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.HEALTHY
+        assert load_pool(provider).select().access_token == fresh["access_token"]
+
+
+@pytest.fixture
+def profile_login_files(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    profile = root / "profiles" / "work"
+    profile.mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-cli"))
+    return profile / "auth.json", root / "auth.json"
+
+
+def test_private_pool_refresh_keeps_its_own_codex_grant_for_the_same_account(profile_login_files, monkeypatch):
+    """Two device logins to one account still have separate refresh tokens."""
+    from hermes_cli import auth
+
+    path, root_file = profile_login_files
+    provider = "openai-codex"
+    now = time.time()
+    shared = {"access_token": _codex_jwt("a", "user", now - 1), "refresh_token": "root-rt"}
+    root_file.write_text(json.dumps({"providers": {provider: {"tokens": shared}}}), encoding="utf-8")
+    before = root_file.read_bytes()
+    row = {"id": "work", "source": "manual:device_code", "auth_type": "oauth",
+           "access_token": _codex_jwt("a", "user", now - 3600), "refresh_token": "work-rt"}
+    path.write_text(json.dumps({"credential_pool": {provider: [row]}}), encoding="utf-8")
+    sent = []
+
+    def renew(_access, refresh_token, **kwargs):
+        sent.append(refresh_token)
+        return {"access_token": _codex_jwt("a", "user", now + 7200), "refresh_token": "work-next"}
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", renew)
+    entry = load_pool(provider).select()
+    assert sent == ["work-rt"]
+    assert entry is not None and entry.refresh_token == "work-next"
+    assert auth.resolve_codex_runtime_credentials(read_only=True)["api_key"] == entry.access_token
+    assert json.loads(path.read_bytes())["credential_pool"][provider][0]["refresh_token"] == "work-next"
+    assert root_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("root_pool", [False, True], ids=["root-sign-in", "root-with-pool"])
+def test_private_codex_rejection_does_not_switch_to_shared_login(profile_login_files, monkeypatch, root_pool):
+    from hermes_cli import auth
+
+    path, root_file = profile_login_files
+    provider = "openai-codex"
+    private = {"access_token": "work-at", "refresh_token": "work-rt"}
+    shared = {"access_token": "root-at", "refresh_token": "root-rt"}
+    root = {"providers": {provider: {"tokens": shared}}}
+    if root_pool:
+        row = {"id": "root", "source": "device_code", "auth_type": "oauth", **shared}
+        root["credential_pool"] = {provider: [row]}
+    root_file.write_text(json.dumps(root), encoding="utf-8")
+    before = root_file.read_bytes()
+    auth._save_codex_tokens(private)
+
+    def reject(*args, **kwargs):
+        raise auth.AuthError("Expired", provider=provider, code="invalid_grant", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", reject)
+    assert load_pool(provider).try_refresh_matching(api_key_hint="work-at") is None
+    assert json.loads(path.read_bytes())["providers"][provider]["tokens"] == {}
+    with pytest.raises(auth.AuthError):
+        auth.resolve_codex_runtime_credentials(read_only=True)
+    assert load_pool(provider).select() is None
+    auth._save_codex_tokens({"access_token": "again-at", "refresh_token": "again-rt"})
+    assert load_pool(provider).select().access_token == "again-at"
+    assert root_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("shared", ["singleton", "pool", "both"])
+def test_pre_upgrade_private_codex_rejection_stays_local(profile_login_files, monkeypatch, shared):
+    """Older pool quarantines dropped the last device row without recording ownership."""
+    from hermes_cli import auth
+    from hermes_cli.provider_auth_health import AuthHealthStatus, evaluate_provider_auth_health
+
+    path, root_file = profile_login_files
+    provider = "openai-codex"
+    rejected = {"tokens": {}, "last_auth_error": {
+        "reason": "credential_pool_refresh_failure", "code": "invalid_grant", "relogin_required": True,
+    }}
+    path.write_text(json.dumps({"providers": {provider: rejected}}), encoding="utf-8")
+    tokens = {"access_token": "root-at", "refresh_token": "root-rt"}
+    root = {}
+    if shared != "pool":
+        root["providers"] = {provider: {"tokens": tokens}}
+    if shared != "singleton":
+        row = {"id": "root", "source": "device_code", "auth_type": "oauth", **tokens}
+        root["credential_pool"] = {provider: [row]}
+    root_file.write_text(json.dumps(root), encoding="utf-8")
+    before = root_file.read_bytes()
+    monkeypatch.setattr("agent.credential_sources.adopt_external_logins_enabled", lambda: True)
+    monkeypatch.setattr(auth, "_import_codex_cli_tokens", lambda: {"access_token": "cli-at", "refresh_token": "cli-rt"})
+
+    assert evaluate_provider_auth_health(provider, attempt_refresh=False).status is AuthHealthStatus.STALE
+    assert not auth.read_credential_pool(provider)
+    assert not auth.read_credential_pool().get(provider)
+    assert load_pool(provider).select() is None
+    with pytest.raises(auth.AuthError):
+        auth.resolve_codex_runtime_credentials()
+    assert auth.get_provider_auth_state(provider) == rejected
+    auth._save_codex_tokens({"access_token": "work-at", "refresh_token": "work-rt"})
+    assert load_pool(provider).select().access_token == "work-at"
+    assert root_file.read_bytes() == before
+
+
+def test_borrowed_xai_failure_keeps_next_sign_in_local(profile_login_files):
+    """xAI saves an interactive login where its previous provider state resolved."""
+    from hermes_cli import auth
+
+    path, root_file = profile_login_files
+    provider = "xai-oauth"
+    path.write_text(json.dumps({"active_provider": "nous", "providers": {}}), encoding="utf-8")
+    old = _entry(provider)
+    tokens = {"access_token": old.access_token, "refresh_token": old.refresh_token}
+    root_file.write_text(json.dumps({"providers": {provider: {"tokens": tokens}}}), encoding="utf-8")
+    before = root_file.read_bytes()
+    error = auth.AuthError("expired", provider=provider, code="invalid_grant", relogin_required=True)
+    assert CredentialPool(provider, [old])._clear_terminal_tokens_state(old, error)
+    assert json.loads(path.read_bytes())["active_provider"] == "nous"
+    new = {"access_token": "work-at", "refresh_token": "work-rt"}
+    auth._save_xai_oauth_tokens(new)
+    assert root_file.read_bytes() == before
+    assert json.loads(path.read_bytes())["providers"][provider]["tokens"] == new
+
+
+def test_late_codex_401_adopts_new_root_login_without_refresh(tmp_path, monkeypatch):
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli import auth
+
+    root = tmp_path / "root"
+    borrower = root / "profiles" / "work"
+    borrower.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    old = {"access_token": _codex_jwt("a", "old", time.time() + 3600), "refresh_token": "old-rt"}
+    fresh = {"access_token": _codex_jwt("a", "new", time.time() + 3600), "refresh_token": "new-rt"}
+    auth._save_codex_tokens(old)
+    with bind_profile_scope(borrower):
+        pool = load_pool("openai-codex")
+        previous = pool.select()
+    auth._save_codex_tokens(fresh)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The late 401 belongs to the previous login")
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", unexpected)
+    with bind_profile_scope(borrower):
+        result = pool.try_refresh_matching(api_key_hint=previous.access_token, credential_id=previous.id)
+        assert result.access_token == fresh["access_token"]
+
+
+def test_pool_skips_codex_grant_already_rejected_during_health_check(tmp_path, monkeypatch):
+    from hermes_cli import auth, auth_codex
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    monkeypatch.setattr(auth_codex, "_TERMINALLY_REJECTED_CODEX_GRANTS", set())
+    old = {"access_token": _codex_jwt("a", "old", time.time() - 3600), "refresh_token": "spent"}
+    fresh = {"access_token": _codex_jwt("b", "new", time.time() + 3600), "refresh_token": "new"}
+    auth._save_codex_tokens(old)
+    attempts = []
+
+    def reject(*args, **kwargs):
+        attempts.append(True)
+        raise auth.AuthError("Expired", provider="openai-codex", code="invalid_grant", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", reject)
+    with pytest.raises(auth.AuthError, match="Expired"):
+        auth.resolve_codex_runtime_credentials()
+
+    # auth add can keep the old device row alongside a working manual login.
+    _write_codex_store(home, old, fresh)
+    assert load_pool("openai-codex").select().access_token == fresh["access_token"]
+    assert len(attempts) == 1
+
+
 def test_terminal_manual_codex_refresh_preserves_independent_access_only_singleton(tmp_path, monkeypatch):
     home = tmp_path / "hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))

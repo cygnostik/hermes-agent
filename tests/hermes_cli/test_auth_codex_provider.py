@@ -2,10 +2,15 @@
 
 import base64
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 
+from agent.credential_pool import CredentialPool, PooledCredential
+from hermes_cli import provider_auth_monitor as monitor
 from hermes_cli.auth import (
     AuthError,
     DEFAULT_CODEX_BASE_URL,
@@ -14,6 +19,7 @@ from hermes_cli.auth import (
     refresh_codex_oauth_pure,
     resolve_codex_runtime_credentials,
 )
+from hermes_cli.provider_auth_health import evaluate_provider_auth_health
 
 
 def _setup_hermes_auth(hermes_home: Path, *, access_token: str = "access", refresh_token: str = "refresh"):
@@ -637,3 +643,107 @@ def test_read_only_pool_resolution_skips_a_revoked_row(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
 
     assert resolve_codex_runtime_credentials(read_only=True)["api_key"] == "healthy" + "-token"
+
+
+def _store_with_relogin_marker(tmp_path, monkeypatch, tokens: dict) -> Path:
+    """An auth store whose Codex singleton holds *tokens* next to an old terminal-refresh marker."""
+    hermes_home = tmp_path / "hermes"
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    auth_file = hermes_home / "auth.json"
+    auth_file.write_text(json.dumps({"version": 1, "providers": {"openai-codex": {
+        "tokens": tokens, "last_refresh": "2026-01-01T00:00:00Z", "auth_mode": "chatgpt",
+        "last_auth_error": {
+            "provider": "openai-codex", "code": "refresh_token_reused", "message": "old failure",
+            "relogin_required": True, "at": "2026-01-01T00:00:00+00:00"},
+    }}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    return auth_file
+
+
+def test_new_codex_login_clears_the_relogin_marker(tmp_path, monkeypatch):
+    """Regression for #175640: the marker describes the grant a new login replaces."""
+    auth_file = _store_with_relogin_marker(tmp_path, monkeypatch, {})
+
+    _save_codex_tokens({"access_token": "fresh-at", "refresh_token": "fresh-rt"})
+
+    state = json.loads(auth_file.read_text(encoding="utf-8"))["providers"]["openai-codex"]
+    assert state["tokens"]["access_token"] == "fresh-at"
+    assert "last_auth_error" not in state
+
+
+@pytest.mark.parametrize(("signed_in", "status"), [(True, "healthy"), (False, "stale")])
+def test_codex_health_honors_the_relogin_marker_only_without_tokens(tmp_path, monkeypatch, signed_in, status):
+    """Regression for #175640: stores that already pair live tokens with an old marker are signed
+    in; a quarantined store (marker, no tokens) still asks for a new login."""
+    live = {"access_token": _expired_codex_jwt(exp=4102444800), "refresh_token": "live-rt"}
+    _store_with_relogin_marker(tmp_path, monkeypatch, live if signed_in else {})
+
+    health = evaluate_provider_auth_health("openai-codex", attempt_refresh=False)
+
+    assert health.status.value == status
+    assert ("old failure" in health.detail) is not signed_in
+
+
+def test_codex_login_acquired_before_quarantine_but_saved_after(tmp_path, monkeypatch):
+    """The device flow timestamps the replacement before the caller takes the save lock."""
+    provider = "openai-codex"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-cli"))
+    old = PooledCredential(
+        id="old", label="old", provider=provider, source="device_code", priority=0,
+        auth_type="oauth", access_token="old-at", refresh_token="old-rt",
+    )
+    _setup_hermes_auth(tmp_path, access_token=old.access_token, refresh_token=old.refresh_token)
+    pool = CredentialPool(provider, [old])
+    error = AuthError("old failure", provider=provider, code="refresh_token_reused", relogin_required=True)
+
+    replacement = {"access_token": _expired_codex_jwt(exp=4102444800), "refresh_token": "new-rt"}
+    acquired = "2026-03-01T00:00:00Z"
+    with patch("agent.credential_pool.pool.datetime") as clock:
+        clock.now.return_value = datetime(2026, 3, 1, 0, 0, 1, tzinfo=UTC)
+        assert pool._clear_terminal_tokens_state(old, error)
+    assert evaluate_provider_auth_health(provider, attempt_refresh=False).status.value == "stale"
+
+    _save_codex_tokens(replacement, last_refresh=acquired)
+    assert resolve_codex_runtime_credentials(read_only=True)["api_key"] == replacement["access_token"]
+    assert evaluate_provider_auth_health(provider, attempt_refresh=False).status.value == "healthy"
+
+
+@pytest.mark.parametrize("stamp", ["2026-03-01T00:00:00Z", "2026-02-28T23:59:59Z", None],
+                         ids=["equal", "earlier", "missing"])
+def test_codex_monitor_renews_once_despite_old_marker(tmp_path, monkeypatch, stamp):
+    """A passive check leaves the store alone. The monitor can still renew an expired login."""
+    provider = "openai-codex"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-cli"))
+    monkeypatch.setattr(monitor, "WATCHED_OAUTH_PROVIDERS", (provider,))
+    providers = _codex_singleton_state(_expired_codex_jwt(), "renewable-rt")
+    state = providers[provider]
+    state["last_auth_error"] = {
+        "code": "refresh_token_reused", "relogin_required": True, "at": "2026-03-01T00:00:00+00:00",
+    }
+    if stamp is None:
+        state.pop("last_refresh")
+    else:
+        state["last_refresh"] = stamp
+    store = tmp_path / "auth.json"
+    store.write_text(json.dumps({"version": 1, "providers": providers}), encoding="utf-8")
+    before = store.read_bytes()
+    rotated = {"access_token": _expired_codex_jwt(exp=4102444800), "refresh_token": "next-rt"}
+
+    monitor.reset_monitor_state_for_tests()
+    try:
+        with patch("hermes_cli.auth.refresh_codex_oauth_pure", return_value=rotated) as renew:
+            monitor.snapshot_provider_auth_health()
+            renew.assert_not_called()
+            assert store.read_bytes() == before
+            for _ in range(2):
+                monitor._evaluate_home_once(tmp_path, attempt_refresh=True)
+                renew.assert_called_once()
+                assert renew.call_args.args[1] == "renewable-rt"
+                assert json.loads(store.read_bytes())["providers"][provider]["tokens"] == rotated
+                health, = monitor.snapshot_provider_auth_health()
+                assert health.status.value == "healthy"
+    finally:
+        monitor.reset_monitor_state_for_tests()
