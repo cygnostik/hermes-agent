@@ -1,0 +1,23 @@
+name: usershell
+title: UserShell
+repo: "https://github.com/cygnostik/usershell-hermes"
+subdir: usershell
+sha: "d4f05d953b9cb6d21b5fe9ef3200e6659e177dae"
+maintainer: cygnostik
+tier: community
+category: desktop
+version: "0.1.0"
+requires_hermes: ">=1.1.2"
+description: Set up Hermes Webapp single sign-on with your own OpenID Connect provider.
+readme: true
+image: "https://raw.githubusercontent.com/cygnostik/usershell-hermes/d4f05d953b9cb6d21b5fe9ef3200e6659e177dae/docs/media/catalog-banner.png"
+screenshots:
+  - "https://raw.githubusercontent.com/cygnostik/usershell-hermes/d4f05d953b9cb6d21b5fe9ef3200e6659e177dae/docs/media/01-directory.png"
+  - "https://raw.githubusercontent.com/cygnostik/usershell-hermes/d4f05d953b9cb6d21b5fe9ef3200e6659e177dae/docs/media/02-discovery.png"
+  - "https://raw.githubusercontent.com/cygnostik/usershell-hermes/d4f05d953b9cb6d21b5fe9ef3200e6659e177dae/docs/media/03-saved.png"
+  - "https://raw.githubusercontent.com/cygnostik/usershell-hermes/d4f05d953b9cb6d21b5fe9ef3200e6659e177dae/docs/media/04-restored.png"
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
